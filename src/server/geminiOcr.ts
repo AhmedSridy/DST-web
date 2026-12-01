@@ -169,15 +169,26 @@ function createAiClient(apiKey: string): GoogleGenAI {
 export class GeminiKeyFailoverManager {
   private cooldownUntilByKey = new Map<string, number>();
   private activeKeyIndex = 0;
+  private readonly getKeys: () => string[];
+  private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly quotaCooldownMs: number;
+  private readonly authCooldownMs: number;
 
   constructor(
-    private readonly getKeys: () => string[] = () => collectGeminiApiKeys(process.env),
-    private readonly now: () => number = () => Date.now(),
-    private readonly sleep: (ms: number) => Promise<void> = (ms) =>
+    getKeys: () => string[] = () => collectGeminiApiKeys(process.env),
+    now: () => number = () => Date.now(),
+    sleep: (ms: number) => Promise<void> = (ms) =>
       new Promise((resolve) => setTimeout(resolve, ms)),
-    private readonly quotaCooldownMs = QUOTA_COOLDOWN_MS,
-    private readonly authCooldownMs = AUTH_ERROR_COOLDOWN_MS,
-  ) {}
+    quotaCooldownMs = QUOTA_COOLDOWN_MS,
+    authCooldownMs = AUTH_ERROR_COOLDOWN_MS,
+  ) {
+    this.getKeys = getKeys;
+    this.now = now;
+    this.sleep = sleep;
+    this.quotaCooldownMs = quotaCooldownMs;
+    this.authCooldownMs = authCooldownMs;
+  }
 
   /**
    * Executes a Gemini API call with automatic, transparent failover across all configured keys.

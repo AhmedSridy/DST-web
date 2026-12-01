@@ -353,7 +353,7 @@ export const AdminAndAuditView: React.FC = () => {
           <strong>سياسة الدخول والصلاحيات:</strong>{' '}
           {authMode === 'preview'
             ? 'في وضع المعاينة المحلية تُحفظ الحسابات محليًا لتجربة الأدوار. في بيئة الإنتاج السحابية يتم الدخول حصريًا بدعوة من المدير عبر Google Auth وقواعد Firestore Security Rules.'
-            : 'التسجيل المفتوح معطّل تمامًا: لا يمكن لأي حساب Google الدخول إلا إذا كان المدير الرئيسي أو أُضيف مسبقًا من هنا في سجل الدعوات (user_invites). تُفرض كافة الصلاحيات ونطاق المحافظات عبر قواعد أمان Firestore.'}
+            : 'التسجيل المفتوح معطّل تمامًا: لا يمكن لأي حساب (Google أو البريد الإلكتروني وكلمة المرور) الدخول إلا إذا كان المدير الرئيسي أو أُضيف مسبقًا من هنا في سجل الدعوات (user_invites). تُفرض كافة الصلاحيات ونطاق المحافظات عبر قواعد أمان Firestore.'}
         </p>
       </div>
 
@@ -490,7 +490,7 @@ export const AdminAndAuditView: React.FC = () => {
                   </h3>
                 </div>
                 <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  تُفعَّل تلقائيًا عند أول دخول بحساب Google
+                  تُفعَّل تلقائيًا عند أول دخول بحساب معتمد (Google أو البريد الإلكتروني)
                 </span>
               </div>
               <div className="overflow-x-auto">
@@ -872,7 +872,7 @@ export const AdminAndAuditView: React.FC = () => {
 
             {authMode === 'firebase' && !userForm.uid && (
               <p className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 text-[11px] text-emerald-900 dark:text-emerald-200">
-                عند حفظ الدعوة، سيتمكن صاحب هذا البريد الإلكتروني من تسجيل الدخول عبر Google ويُربط تلقائيًا بالدور والمحافظات والصلاحيات المحددة أدناه.
+                عند حفظ الدعوة، سيتمكن صاحب هذا البريد الإلكتروني من تسجيل الدخول عبر Google أو البريد الإلكتروني وكلمة المرور، ويُربط تلقائيًا بالدور والمحافظات والصلاحيات المحددة أدناه.
               </p>
             )}
 
@@ -890,12 +890,13 @@ export const AdminAndAuditView: React.FC = () => {
 
               <label className="space-y-1">
                 <span className="font-bold text-slate-700 dark:text-slate-300">
-                  البريد الإلكتروني (Google) *
+                  البريد الإلكتروني (Google أو البريد وكلمة المرور) *
                 </span>
                 <input
                   type="email"
                   required
                   dir="ltr"
+                  placeholder="name@example.com"
                   disabled={Boolean(userForm.uid || userForm.inviteId)}
                   value={userForm.email}
                   onChange={(e) => setUserForm({ ...userForm, email: e.target.value })}

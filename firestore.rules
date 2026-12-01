@@ -463,6 +463,27 @@ service cloud.firestore {
         (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
+    function isValidFieldDailyTask(data) {
+      return data.keys().hasAll(['governorateId', 'taskDate', 'title', 'category', 'priority', 'isCompleted', 'notes', 'createdByUid']) &&
+        data.keys().hasOnly(['governorateId', 'associationId', 'taskDate', 'title', 'category', 'priority', 'isCompleted', 'completedAt', 'completedByUid', 'completedByName', 'notes', 'assignedToName', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt']) &&
+        isValidId(data.governorateId) &&
+        (!('associationId' in data) || data.associationId == '' || isValidId(data.associationId)) &&
+        isValidDateIso(data.taskDate) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.category in ['disbursement_check', 'balance_audit', 'tractor_inspection', 'sheet_upload', 'general'] &&
+        data.priority in ['normal', 'high', 'urgent'] &&
+        data.isCompleted is bool &&
+        (!('completedAt' in data) || data.completedAt == null || (data.completedAt is string && data.completedAt.size() <= 40)) &&
+        (!('completedByUid' in data) || data.completedByUid == null || isValidId(data.completedByUid)) &&
+        (!('completedByName' in data) || (data.completedByName is string && data.completedByName.size() <= 120)) &&
+        data.notes is string && data.notes.size() <= 1000 &&
+        (!('assignedToName' in data) || (data.assignedToName is string && data.assignedToName.size() <= 120)) &&
+        isValidId(data.createdByUid) &&
+        (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 120)) &&
+        (!('createdAt' in data) || data.createdAt is timestamp) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
     // ==================== Collections ====================
     // Health check document for startup testConnection()
     match /test/connection {
@@ -823,6 +844,42 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidId(ruleId) && isActiveCaller() && (
+        isAdmin() || (
+          userCanAccessGov(existing().governorateId) &&
+          !hasRole(['viewer']) &&
+          (existing().createdByUid == request.auth.uid || hasRole(['supervisor', 'chief']))
+        )
+      );
+    }
+
+    // Field Staff Daily Tasks (Governorate-scoped; non-viewer field staff can complete & update notes; creator/supervisor/chief/admin can edit/delete)
+    match /field_daily_tasks/{taskId} {
+      allow get: if isValidId(taskId) && isActiveCaller() && userCanAccessGov(existing().governorateId);
+      allow list: if isUnrestrictedGovCaller() || (
+        isActiveCaller() &&
+        userCanAccessGov(resource.data.governorateId)
+      );
+      allow create: if isValidId(taskId) && isActiveCaller() && isValidFieldDailyTask(incoming()) &&
+        userCanAccessGov(incoming().governorateId) &&
+        !hasRole(['viewer']) &&
+        incoming().createdByUid == request.auth.uid &&
+        (!('createdAt' in incoming()) || incoming().createdAt == request.time) &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
+      allow update: if isValidId(taskId) && isActiveCaller() && isValidFieldDailyTask(incoming()) &&
+        incoming().governorateId == existing().governorateId &&
+        incoming().createdByUid == existing().createdByUid &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) && (
+          isAdmin() ||
+          (userCanAccessGov(existing().governorateId) &&
+            !hasRole(['viewer']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['isCompleted', 'completedAt', 'completedByUid', 'completedByName', 'notes', 'updatedAt'])) ||
+          (userCanAccessGov(existing().governorateId) &&
+            !hasRole(['viewer']) &&
+            (existing().createdByUid == request.auth.uid || hasRole(['supervisor', 'chief'])) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['associationId', 'taskDate', 'title', 'category', 'priority', 'isCompleted', 'completedAt', 'completedByUid', 'completedByName', 'notes', 'assignedToName', 'updatedAt']))
+        );
+      allow delete: if isValidId(taskId) && isActiveCaller() && (
         isAdmin() || (
           userCanAccessGov(existing().governorateId) &&
           !hasRole(['viewer']) &&

@@ -12,12 +12,15 @@ import {
   Search,
   Slash,
   Trash2,
+  Warehouse,
   X,
 } from 'lucide-react';
 import { useAppData } from '../context/AppDataContext.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
+import { getTodayDateIso } from '../data/seedData.ts';
 import type { AssociationLinkedRecordCounts } from '../lib/firestoreRepo.ts';
 import type { AgriculturalAssociation } from '../types/domain.ts';
+import { computeBalancesReport, type AssociationBalanceEntry } from '../utils/analytics.ts';
 import {
   MAX_ASSOCIATION_NAME_LENGTH,
   normalizeArabicName,
@@ -27,15 +30,21 @@ import {
 } from '../utils/arabicNormalize.ts';
 import { formatNumberAr } from '../utils/calculations.ts';
 import { getVisibleGovernorates, hasGranularAccess } from '../utils/rbac.ts';
+import type { AssociationsViewPersistedState } from '../utils/viewStatePersistence.ts';
+import { AssociationDetailPanel } from './AssociationDetailPanel.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 import { useOnlineStatus } from './PwaControls.tsx';
 
 interface AssociationsManagerViewProps {
   initialGovId?: string;
+  persistedState?: AssociationsViewPersistedState;
+  onPersistedStateChange?: (next: AssociationsViewPersistedState) => void;
 }
 
 export const AssociationsManagerView: React.FC<AssociationsManagerViewProps> = ({
   initialGovId,
+  persistedState,
+  onPersistedStateChange,
 }) => {
   const { profile, authMode } = useAuth();
   const isOnline = useOnlineStatus();
@@ -44,6 +53,8 @@ export const AssociationsManagerView: React.FC<AssociationsManagerViewProps> = (
     centers,
     villages,
     associations,
+    reports,
+    disbursements,
     saveAssociation,
     addBulkAssociations,
     deactivateAssociation,
@@ -61,16 +72,21 @@ export const AssociationsManagerView: React.FC<AssociationsManagerViewProps> = (
   const visibleGovSet = useMemo(() => new Set(visibleGovs.map((g) => g.id)), [visibleGovs]);
 
   const [activeGovId, setActiveGovId] = useState<string>(() => {
+    if (persistedState?.govId && visibleGovSet.has(persistedState.govId)) {
+      return persistedState.govId;
+    }
     if (initialGovId && visibleGovSet.has(initialGovId)) return initialGovId;
     return visibleGovs[0]?.id || 'gov-ismailia';
   });
 
-  useEffect(() => {
-    if (initialGovId && visibleGovSet.has(initialGovId)) {
-      setActiveGovId(initialGovId);
-      setFilterCenterId('all');
-    }
-  }, [initialGovId, visibleGovSet]);
+  const [filterCenterId, setFilterCenterId] = useState<string>(
+    () => persistedState?.centerId || 'all',
+  );
+  const [searchQuery, setSearchQuery] = useState(() => persistedState?.searchQuery || '');
+  const [showInactive, setShowInactive] = useState(() => Boolean(persistedState?.showInactive));
+  const [selectedAssociationId, setSelectedAssociationId] = useState<string | null>(
+    () => persistedState?.selectedAssociationId ?? null,
+  );
 
   useEffect(() => {
     if (visibleGovs.length > 0 && !visibleGovSet.has(activeGovId)) {
@@ -78,9 +94,58 @@ export const AssociationsManagerView: React.FC<AssociationsManagerViewProps> = (
     }
   }, [activeGovId, visibleGovSet, visibleGovs]);
 
-  const [filterCenterId, setFilterCenterId] = useState<string>('all');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [showInactive, setShowInactive] = useState(false);
+  // Persist current view & open association page so switching sidebar tabs returns to the exact same view
+  useEffect(() => {
+    onPersistedStateChange?.({
+      govId: activeGovId,
+      centerId: filterCenterId,
+      searchQuery,
+      showInactive,
+      selectedAssociationId,
+    });
+  }, [
+    activeGovId,
+    filterCenterId,
+    onPersistedStateChange,
+    searchQuery,
+    selectedAssociationId,
+    showInactive,
+  ]);
+
+  const selectedAssociation = useMemo(() => {
+    if (!selectedAssociationId) return null;
+    const found = associations.find((a) => a.id === selectedAssociationId);
+    if (!found || !visibleGovSet.has(found.governorateId)) return null;
+    return found;
+  }, [associations, selectedAssociationId, visibleGovSet]);
+
+  const latestBalanceDate = useMemo(() => {
+    const today = getTodayDateIso();
+    let maxDate = today;
+    for (const r of reports) {
+      if (r.reportDate && r.reportDate > maxDate) maxDate = r.reportDate;
+    }
+    return maxDate;
+  }, [reports]);
+
+  const balanceByAssociationId = useMemo(() => {
+    const map = new Map<string, AssociationBalanceEntry>();
+    const activeGovObj = governorates.find((g) => g.id === activeGovId);
+    if (!activeGovObj) return map;
+    const report = computeBalancesReport({
+      governorates: [activeGovObj],
+      associations,
+      reports,
+      disbursements,
+      upToDate: latestBalanceDate,
+    });
+    for (const govEntry of report.byGovernorate) {
+      for (const a of govEntry.associations) {
+        map.set(a.associationId, a);
+      }
+    }
+    return map;
+  }, [activeGovId, associations, disbursements, governorates, latestBalanceDate, reports]);
 
   // Single-add inline bar state
   const [singleName, setSingleName] = useState('');
@@ -375,8 +440,17 @@ export const AssociationsManagerView: React.FC<AssociationsManagerViewProps> = (
 
   return (
     <div className="space-y-5">
-      {/* Header & Governorate Selector */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      {selectedAssociation ? (
+        <AssociationDetailPanel
+          association={selectedAssociation}
+          backLabel="العودة إلى قائمة الجمعيات"
+          onBack={() => setSelectedAssociationId(null)}
+          onEditAssociation={canManage ? (assoc) => setEditing(assoc) : undefined}
+        />
+      ) : (
+        <>
+          {/* Header & Governorate Selector */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2.5">
             <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">
@@ -591,16 +665,17 @@ export const AssociationsManagerView: React.FC<AssociationsManagerViewProps> = (
                 <th className="px-3 py-3 text-right">الكود</th>
                 <th className="px-3 py-3 text-right">اسم الجمعية</th>
                 <th className="px-3 py-3 text-right">المركز / نقطة التوزيع</th>
+                <th className="px-3 py-3 text-center">الرصيد الحالي</th>
                 <th className="px-3 py-3 text-right">ملاحظات / المدير</th>
                 <th className="px-3 py-3 text-center">الحالة</th>
-                {canManage && <th className="px-3 py-3 text-center">الترتيب والإجراءات</th>}
+                <th className="px-3 py-3 text-center">الرصيد والإجراءات</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-700">
               {filteredAssociations.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={canManage ? 7 : 6}
+                    colSpan={8}
                     className="px-4 py-8 text-center text-slate-500 dark:text-slate-400"
                   >
                     لا توجد جمعيات مسجلة في هذه المحافظة أو مطابقة لمعايير البحث الحالية.
@@ -609,6 +684,7 @@ export const AssociationsManagerView: React.FC<AssociationsManagerViewProps> = (
               ) : (
                 filteredAssociations.map((assoc, idx) => {
                   const isAct = assoc.isActive !== false && assoc.active !== false;
+                  const bal = balanceByAssociationId.get(assoc.id);
                   const ctr = centers.find((c) => c.id === assoc.centerId);
                   const vil = villages.find((v) => v.id === assoc.villageId);
                   const activeIdx = govActiveAssociations.findIndex((a) => a.id === assoc.id);
@@ -653,14 +729,38 @@ export const AssociationsManagerView: React.FC<AssociationsManagerViewProps> = (
                         {assoc.code}
                       </td>
                       <td className="px-3 py-3 font-semibold text-slate-900 dark:text-slate-100">
-                        <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedAssociationId(assoc.id)}
+                          className="flex items-center gap-2 text-right hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors"
+                        >
                           <Building2 className="w-4 h-4 text-slate-400 shrink-0" />
-                          <span>{assoc.nameAr}</span>
-                        </div>
+                          <span className="underline decoration-slate-300 dark:decoration-slate-600 underline-offset-4 hover:decoration-emerald-600">
+                            {assoc.nameAr}
+                          </span>
+                        </button>
                       </td>
                       <td className="px-3 py-3 text-slate-600 dark:text-slate-300">
                         {ctr?.nameAr || 'نقطة توزيع عامة'}
                         {vil ? ` · ${vil.nameAr}` : ''}
+                      </td>
+                      <td className="px-3 py-3 text-center whitespace-nowrap">
+                        {bal && bal.hasAnyRecord ? (
+                          <div className="space-y-0.5">
+                            <div className="font-mono-num font-bold text-emerald-800 dark:text-emerald-400">
+                              {formatNumberAr(bal.total)} شيكارة
+                            </div>
+                            <div className="text-[10px] font-mono-num text-slate-500 dark:text-slate-400">
+                              ي:{bal.urea === null ? '—' : formatNumberAr(bal.urea)} · ن:
+                              {bal.nitrate === null ? '—' : formatNumberAr(bal.nitrate)} · س:
+                              {bal.sulfate === null ? '—' : formatNumberAr(bal.sulfate)}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="inline-block rounded px-2 py-0.5 text-[11px] bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                            لم يُسجل بعد
+                          </span>
+                        )}
                       </td>
                       <td className="px-3 py-3 text-slate-700 dark:text-slate-300 max-w-[220px]">
                         {assoc.notes && (
@@ -690,33 +790,43 @@ export const AssociationsManagerView: React.FC<AssociationsManagerViewProps> = (
                           </span>
                         )}
                       </td>
-                      {canManage && (
-                        <td className="px-3 py-3 text-center whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1">
-                            {isAct && (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={!canMoveUp}
-                                  onClick={() => void moveAssociationStep(assoc.id, -1)}
-                                  aria-label={`رفع ترتيب ${assoc.nameAr}`}
-                                  title="نقل للأعلى"
-                                  className="rounded border border-slate-300 dark:border-slate-600 p-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35"
-                                >
-                                  <ArrowUp className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={!canMoveDown}
-                                  onClick={() => void moveAssociationStep(assoc.id, 1)}
-                                  aria-label={`خفض ترتيب ${assoc.nameAr}`}
-                                  title="نقل للأسفل"
-                                  className="rounded border border-slate-300 dark:border-slate-600 p-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35"
-                                >
-                                  <ArrowDown className="w-3.5 h-3.5" />
-                                </button>
-                              </>
-                            )}
+                      <td className="px-3 py-3 text-center whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            aria-label={`الرصيد وصفحة ${assoc.nameAr}`}
+                            title="فتح صفحة الجمعية وتسجيل / تعديل الرصيد"
+                            onClick={() => setSelectedAssociationId(assoc.id)}
+                            className="inline-flex items-center gap-1 rounded border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-1 text-[11px] font-bold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60"
+                          >
+                            <Warehouse className="w-3 h-3" />
+                            <span>الرصيد</span>
+                          </button>
+                          {canManage && isAct && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={!canMoveUp}
+                                onClick={() => void moveAssociationStep(assoc.id, -1)}
+                                aria-label={`رفع ترتيب ${assoc.nameAr}`}
+                                title="نقل للأعلى"
+                                className="rounded border border-slate-300 dark:border-slate-600 p-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!canMoveDown}
+                                onClick={() => void moveAssociationStep(assoc.id, 1)}
+                                aria-label={`خفض ترتيب ${assoc.nameAr}`}
+                                title="نقل للأسفل"
+                                className="rounded border border-slate-300 dark:border-slate-600 p-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
+                          {canManage && (
                             <button
                               type="button"
                               aria-label={`تعديل ${assoc.nameAr}`}
@@ -725,7 +835,9 @@ export const AssociationsManagerView: React.FC<AssociationsManagerViewProps> = (
                             >
                               <Edit3 className="w-3.5 h-3.5" />
                             </button>
-                            {isAct ? (
+                          )}
+                          {canManage &&
+                            (isAct ? (
                               <button
                                 type="button"
                                 aria-label={`إيقاف ${assoc.nameAr}`}
@@ -745,30 +857,29 @@ export const AssociationsManagerView: React.FC<AssociationsManagerViewProps> = (
                                 <RotateCcw className="w-3 h-3" />
                                 إعادة تفعيل
                               </button>
-                            )}
-                            {isAdmin && (
-                              <button
-                                type="button"
-                                disabled={permDeleteOfflineBlocked || countingAssocId === assoc.id}
-                                aria-label={`حذف نهائي ${assoc.nameAr}`}
-                                title={
-                                  permDeleteOfflineBlocked
-                                    ? 'الحذف النهائي يتطلب اتصالًا بالإنترنت'
-                                    : 'حذف نهائي (يمحو الجمعية وسجلاتها)'
-                                }
-                                onClick={() => void handleOpenPermanentDelete(assoc)}
-                                className="rounded border border-rose-300 dark:border-rose-800 p-1.5 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-40"
-                              >
-                                {countingAssocId === assoc.id ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                ) : (
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      )}
+                            ))}
+                          {canManage && isAdmin && (
+                            <button
+                              type="button"
+                              disabled={permDeleteOfflineBlocked || countingAssocId === assoc.id}
+                              aria-label={`حذف نهائي ${assoc.nameAr}`}
+                              title={
+                                permDeleteOfflineBlocked
+                                  ? 'الحذف النهائي يتطلب اتصالًا بالإنترنت'
+                                  : 'حذف نهائي (يمحو الجمعية وسجلاتها)'
+                              }
+                              onClick={() => void handleOpenPermanentDelete(assoc)}
+                              className="rounded border border-rose-300 dark:border-rose-800 p-1.5 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-40"
+                            >
+                              {countingAssocId === assoc.id ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </td>
                     </tr>
                   );
                 })
@@ -777,6 +888,8 @@ export const AssociationsManagerView: React.FC<AssociationsManagerViewProps> = (
           </table>
         </div>
       </div>
+        </>
+      )}
 
       {/* Bulk Add Modal with Live Preview */}
       {bulkOpen && (

@@ -27,6 +27,7 @@ import {
   deleteImageAttachmentAdminFs,
   deleteIntegrationLogAdminFs,
   deleteStockAlertRuleFs,
+  deleteFieldTaskFs,
   deleteTractorFs,
   deleteUserOrInviteFs,
   dismissStockAlertRuleFs,
@@ -40,11 +41,14 @@ import {
   restoreDayRecordsFs,
   saveAssociationFs,
   saveDisbursementsBatchFs,
+  saveFieldTaskFs,
   saveImageAttachmentFs,
   saveStockAlertRuleFs,
   setAssociationActiveFs,
+  toggleFieldTaskCompletedFs,
   toggleStockAlertRuleEnabledFs,
   transitionReportStatusFs,
+  updateFieldTaskNotesFs,
   updateImageAttachmentAdminFs,
   updateIntegrationLogAdminFs,
   updateSystemSettingsFs,
@@ -62,6 +66,7 @@ import type {
   DailyReport,
   DeletedDaySnapshot,
   FertilizerType,
+  FieldDailyTask,
   Governorate,
   GovernorateCenter,
   GranularPermissions,
@@ -84,6 +89,12 @@ import type {
 import { getAppCheckToken } from '../lib/firebase.ts';
 import { addDaysIso } from '../utils/analytics.ts';
 import { stripSensitiveUserFields } from '../utils/disbursementDedup.ts';
+import {
+  buildMissingRoutineTasksForDate,
+  sanitizeFieldTaskNotes,
+  validateFieldTaskInput,
+  type FieldTaskInputPayload,
+} from '../utils/fieldTasks.ts';
 import {
   evaluateStockAlertRules,
   validateStockAlertRuleInput,
@@ -136,6 +147,7 @@ interface AppDataState {
   settings: SystemSettings;
   notifications: AppNotification[];
   stockAlertRules: StockAlertRule[];
+  fieldTasks: FieldDailyTask[];
   auditLogs: AuditLogEntry[];
   users: UserProfile[];
   invites: UserInvite[];
@@ -297,6 +309,11 @@ interface AppDataContextValue extends AppDataState {
   sendStockAlertEmailNow: (
     item: EvaluatedStockAlert,
   ) => Promise<{ ok: boolean; status: StockAlertEmailStatus; message: string }>;
+  saveFieldTask: (input: FieldTaskInputPayload) => Promise<void>;
+  toggleFieldTaskCompleted: (taskId: string, isCompleted: boolean) => Promise<void>;
+  updateFieldTaskNotes: (taskId: string, notes: string) => Promise<void>;
+  deleteFieldTask: (taskId: string) => Promise<void>;
+  createRoutineFieldTasks: (params: { governorateId: string; taskDate: string }) => Promise<number>;
   exportBackupJson: () => string;
   restoreBackupJson: (rawJson: string) => Promise<void>;
   addAuditEntryLocal: (
@@ -337,6 +354,7 @@ function buildInitialSeedState(_currentUser?: UserProfile | null): AppDataState 
     settings: SEED_SYSTEM_SETTINGS,
     notifications: [],
     stockAlertRules: [],
+    fieldTasks: [],
     auditLogs: createSeedAuditLogs(today),
     users: IS_PREVIEW_MODE_ENABLED ? Object.values(PREVIEW_USERS) : [],
     invites: [],
@@ -413,6 +431,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           associations: sortAssociationsByOrder(cached.associations || SEED_ASSOCIATIONS),
           invites: cached.invites || [],
           stockAlertRules: Array.isArray(cached.stockAlertRules) ? cached.stockAlertRules : [],
+          fieldTasks: Array.isArray(cached.fieldTasks) ? cached.fieldTasks : [],
           settings: { ...SEED_SYSTEM_SETTINGS, ...(cached.settings || {}) },
           roles: cached.roles?.length >= SEED_ROLES.length ? cached.roles : SEED_ROLES,
           governorates:
@@ -439,6 +458,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setState({
             ...cached,
             stockAlertRules: Array.isArray(cached.stockAlertRules) ? cached.stockAlertRules : [],
+            fieldTasks: Array.isArray(cached.fieldTasks) ? cached.fieldTasks : [],
           });
         }
         return;
@@ -452,6 +472,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setState({
           ...cached,
           stockAlertRules: Array.isArray(cached.stockAlertRules) ? cached.stockAlertRules : [],
+          fieldTasks: Array.isArray(cached.fieldTasks) ? cached.fieldTasks : [],
         });
       }
       pushToast({
@@ -2614,6 +2635,294 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     pushToast({ type: 'success', title: 'تم حذف قاعدة التنبيه نهائيًا' });
   };
 
+  const saveFieldTask = async (input: FieldTaskInputPayload) => {
+    if (!profile || profile.role === 'viewer') {
+      throw new Error('حساب المشاهدة فقط لا يملك صلاحية إضافة أو تعديل المهام اليومية.');
+    }
+    if (!canAccessGovernorate(profile, input.governorateId)) {
+      throw new Error('ليس لديك صلاحية على هذه المحافظة.');
+    }
+
+    const validation = validateFieldTaskInput(input);
+    if (!validation.ok) {
+      throw new Error(validation.error);
+    }
+    const clean = validation.value;
+
+    if (authMode === 'firebase') {
+      if (!isOnline) {
+        throw new Error('حفظ المهام اليومية في الوضع السحابي يتطلب اتصالًا بالإنترنت.');
+      }
+      const { task, auditEntry } = await saveFieldTaskFs(input, profile);
+      await commitState((prev) => {
+        const exists = prev.fieldTasks.some((t) => t.id === task.id);
+        return {
+          ...prev,
+          fieldTasks: exists
+            ? prev.fieldTasks.map((t) => (t.id === task.id ? task : t))
+            : [task, ...prev.fieldTasks],
+          auditLogs: [auditEntry, ...prev.auditLogs],
+        };
+      });
+      pushToast({
+        type: 'success',
+        title: input.id ? 'تم تحديث المهمة الميدانية' : 'تمت إضافة المهمة اليومية بنجاح',
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const taskId = input.id || `ftask-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const existingLocal = state.fieldTasks.find((t) => t.id === taskId);
+    const nextTask: FieldDailyTask = existingLocal
+      ? {
+          ...existingLocal,
+          associationId: clean.associationId,
+          taskDate: clean.taskDate,
+          title: clean.title,
+          category: clean.category,
+          priority: clean.priority,
+          notes: clean.notes,
+          assignedToName: clean.assignedToName,
+          updatedAt: nowIso,
+        }
+      : {
+          id: taskId,
+          governorateId: clean.governorateId,
+          associationId: clean.associationId,
+          taskDate: clean.taskDate,
+          title: clean.title,
+          category: clean.category,
+          priority: clean.priority,
+          isCompleted: Boolean(input.isCompleted),
+          completedAt: input.isCompleted ? nowIso : null,
+          completedByUid: input.isCompleted ? profile.uid : null,
+          completedByName: input.isCompleted ? profile.displayName : '',
+          notes: clean.notes,
+          assignedToName: clean.assignedToName || profile.displayName,
+          createdByUid: profile.uid,
+          createdByName: profile.displayName,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+    await commitState((prev) => ({
+      ...prev,
+      fieldTasks: existingLocal
+        ? prev.fieldTasks.map((t) => (t.id === taskId ? nextTask : t))
+        : [nextTask, ...prev.fieldTasks],
+    }));
+    addAuditEntryLocal(
+      existingLocal ? 'UPDATE_FIELD_TASK' : 'CREATE_FIELD_TASK',
+      'field_daily_tasks',
+      taskId,
+      `${existingLocal ? 'تعديل' : 'إضافة'} مهمة ميدانية: ${nextTask.title}`,
+    );
+    pushToast({
+      type: 'success',
+      title: existingLocal ? 'تم تحديث المهمة الميدانية' : 'تمت إضافة المهمة اليومية بنجاح',
+    });
+  };
+
+  const toggleFieldTaskCompleted = async (taskId: string, isCompleted: boolean) => {
+    if (!profile || profile.role === 'viewer') {
+      throw new Error('حساب المشاهدة فقط لا يملك صلاحية تحديث حالة المهام.');
+    }
+    const target = state.fieldTasks.find((t) => t.id === taskId);
+    if (!target) return;
+
+    if (authMode === 'firebase') {
+      if (!isOnline) {
+        throw new Error('تحديث حالة المهمة في الوضع السحابي يتطلب اتصالًا بالإنترنت.');
+      }
+      const { updated, auditEntry } = await toggleFieldTaskCompletedFs(target, isCompleted, profile);
+      await commitState((prev) => ({
+        ...prev,
+        fieldTasks: prev.fieldTasks.map((t) => (t.id === taskId ? updated : t)),
+        auditLogs: [auditEntry, ...prev.auditLogs],
+      }));
+      pushToast({
+        type: 'success',
+        title: isCompleted ? 'تم تحديد المهمة كمكتملة' : 'تمت إعادة فتح المهمة',
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated: FieldDailyTask = {
+      ...target,
+      isCompleted,
+      completedAt: isCompleted ? nowIso : null,
+      completedByUid: isCompleted ? profile.uid : null,
+      completedByName: isCompleted ? profile.displayName : '',
+      updatedAt: nowIso,
+    };
+
+    await commitState((prev) => ({
+      ...prev,
+      fieldTasks: prev.fieldTasks.map((t) => (t.id === taskId ? updated : t)),
+    }));
+    addAuditEntryLocal(
+      isCompleted ? 'COMPLETE_FIELD_TASK' : 'REOPEN_FIELD_TASK',
+      'field_daily_tasks',
+      taskId,
+      `${isCompleted ? 'إتمام' : 'إعادة فتح'} المهمة الميدانية: ${target.title}`,
+    );
+    pushToast({
+      type: 'success',
+      title: isCompleted ? 'تم تحديد المهمة كمكتملة' : 'تمت إعادة فتح المهمة',
+    });
+  };
+
+  const updateFieldTaskNotes = async (taskId: string, rawNotes: string) => {
+    if (!profile || profile.role === 'viewer') {
+      throw new Error('حساب المشاهدة فقط لا يملك صلاحية تعديل ملاحظات المهام.');
+    }
+    const target = state.fieldTasks.find((t) => t.id === taskId);
+    if (!target) return;
+
+    if (authMode === 'firebase') {
+      if (!isOnline) {
+        throw new Error('حفظ ملاحظات المهمة في الوضع السحابي يتطلب اتصالًا بالإنترنت.');
+      }
+      const { updated, auditEntry } = await updateFieldTaskNotesFs(target, rawNotes, profile);
+      await commitState((prev) => ({
+        ...prev,
+        fieldTasks: prev.fieldTasks.map((t) => (t.id === taskId ? updated : t)),
+        auditLogs: [auditEntry, ...prev.auditLogs],
+      }));
+      pushToast({ type: 'success', title: 'تم حفظ الملاحظة الميدانية بنجاح' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const cleanNotes = sanitizeFieldTaskNotes(rawNotes);
+    await commitState((prev) => ({
+      ...prev,
+      fieldTasks: prev.fieldTasks.map((t) =>
+        t.id === taskId ? { ...t, notes: cleanNotes, updatedAt: nowIso } : t,
+      ),
+    }));
+    addAuditEntryLocal(
+      'UPDATE_FIELD_TASK_NOTES',
+      'field_daily_tasks',
+      taskId,
+      `تحديث الملاحظات الميدانية للمهمة: ${target.title}`,
+    );
+    pushToast({ type: 'success', title: 'تم حفظ الملاحظة الميدانية بنجاح' });
+  };
+
+  const deleteFieldTask = async (taskId: string) => {
+    if (!profile || profile.role === 'viewer') {
+      throw new Error('حساب المشاهدة فقط لا يملك صلاحية حذف المهام.');
+    }
+    const target = state.fieldTasks.find((t) => t.id === taskId);
+    if (!target) return;
+
+    if (authMode === 'firebase') {
+      if (!isOnline) {
+        throw new Error('حذف المهمة في الوضع السحابي يتطلب اتصالًا بالإنترنت.');
+      }
+      const { auditEntry } = await deleteFieldTaskFs(target, profile);
+      await commitState((prev) => ({
+        ...prev,
+        fieldTasks: prev.fieldTasks.filter((t) => t.id !== taskId),
+        auditLogs: [auditEntry, ...prev.auditLogs],
+      }));
+      pushToast({ type: 'success', title: 'تم حذف المهمة اليومية' });
+      return;
+    }
+
+    await commitState((prev) => ({
+      ...prev,
+      fieldTasks: prev.fieldTasks.filter((t) => t.id !== taskId),
+    }));
+    addAuditEntryLocal('DELETE_FIELD_TASK', 'field_daily_tasks', taskId, `حذف المهمة: ${target.title}`);
+    pushToast({ type: 'success', title: 'تم حذف المهمة اليومية' });
+  };
+
+  const createRoutineFieldTasks = async (params: {
+    governorateId: string;
+    taskDate: string;
+  }): Promise<number> => {
+    if (!profile || profile.role === 'viewer') {
+      throw new Error('حساب المشاهدة فقط لا يملك صلاحية إضافة المهام الروتينية.');
+    }
+    const missing = buildMissingRoutineTasksForDate({
+      governorateId: params.governorateId,
+      taskDate: params.taskDate,
+      assignedToName: profile.displayName,
+      existingTasks: state.fieldTasks,
+    });
+    if (missing.length === 0) {
+      pushToast({
+        type: 'info',
+        title: 'المهام الروتينية لهذا اليوم مضافة بالفعل',
+      });
+      return 0;
+    }
+
+    if (authMode === 'firebase') {
+      if (!isOnline) {
+        throw new Error('إضافة المهام الروتينية في الوضع السحابي يتطلب اتصالًا بالإنترنت.');
+      }
+      const createdTasks: FieldDailyTask[] = [];
+      const createdAudits: AuditLogEntry[] = [];
+      for (const item of missing) {
+        const { task, auditEntry } = await saveFieldTaskFs(item, profile);
+        createdTasks.push(task);
+        createdAudits.push(auditEntry);
+      }
+      await commitState((prev) => ({
+        ...prev,
+        fieldTasks: [...createdTasks, ...prev.fieldTasks],
+        auditLogs: [...createdAudits, ...prev.auditLogs],
+      }));
+      pushToast({
+        type: 'success',
+        title: `تمت إضافة ${createdTasks.length} مهام روتينية ليوم ${params.taskDate}`,
+      });
+      return createdTasks.length;
+    }
+
+    const nowIso = new Date().toISOString();
+    const createdLocal: FieldDailyTask[] = missing.map((item, idx) => ({
+      id: `ftask-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+      governorateId: item.governorateId,
+      associationId: item.associationId || '',
+      taskDate: item.taskDate,
+      title: item.title,
+      category: item.category,
+      priority: item.priority,
+      isCompleted: false,
+      completedAt: null,
+      completedByUid: null,
+      completedByName: '',
+      notes: item.notes || '',
+      assignedToName: item.assignedToName || profile.displayName,
+      createdByUid: profile.uid,
+      createdByName: profile.displayName,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }));
+
+    await commitState((prev) => ({
+      ...prev,
+      fieldTasks: [...createdLocal, ...prev.fieldTasks],
+    }));
+    addAuditEntryLocal(
+      'CREATE_ROUTINE_FIELD_TASKS',
+      'field_daily_tasks',
+      `${params.governorateId}-${params.taskDate}`,
+      `إضافة ${createdLocal.length} مهام روتينية يومية`,
+    );
+    pushToast({
+      type: 'success',
+      title: `تمت إضافة ${createdLocal.length} مهام روتينية ليوم ${params.taskDate}`,
+    });
+    return createdLocal.length;
+  };
+
   const sendStockAlertEmailNow = async (
     item: EvaluatedStockAlert,
   ): Promise<{ ok: boolean; status: StockAlertEmailStatus; message: string }> => {
@@ -2827,6 +3136,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       toggleStockAlertRuleEnabled,
       deleteStockAlertRule,
       sendStockAlertEmailNow,
+      saveFieldTask,
+      toggleFieldTaskCompleted,
+      updateFieldTaskNotes,
+      deleteFieldTask,
+      createRoutineFieldTasks,
       exportBackupJson,
       restoreBackupJson,
       addAuditEntryLocal,

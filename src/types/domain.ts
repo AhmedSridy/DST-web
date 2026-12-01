@@ -293,6 +293,35 @@ export interface StockAlertRule {
   updatedAt: string;
 }
 
+export type FieldTaskCategory =
+  | 'disbursement_check'
+  | 'balance_audit'
+  | 'tractor_inspection'
+  | 'sheet_upload'
+  | 'general';
+
+export type FieldTaskPriority = 'normal' | 'high' | 'urgent';
+
+export interface FieldDailyTask {
+  id: string;
+  governorateId: string;
+  associationId: string;
+  taskDate: string;
+  title: string;
+  category: FieldTaskCategory;
+  priority: FieldTaskPriority;
+  isCompleted: boolean;
+  completedAt: string | null;
+  completedByUid: string | null;
+  completedByName: string;
+  notes: string;
+  assignedToName: string;
+  createdByUid: string;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface SheetOcrExtractedRow {
   rowIndex: number;
   pageNumber?: number;

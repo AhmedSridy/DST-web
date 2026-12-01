@@ -8,6 +8,7 @@ import {
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
   doc,
+  enableNetwork,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
@@ -16,6 +17,10 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { isFirestoreOfflineError } from '../utils/firestoreOfflineResilience.ts';
+
+export const firebaseProjectId = firebaseConfig.projectId;
+export const firestoreDatabaseId = firebaseConfig.firestoreDatabaseId;
 
 const app = initializeApp(firebaseConfig);
 
@@ -54,7 +59,7 @@ function createPersistentFirestore(): Firestore {
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
-        experimentalAutoDetectLongPolling: true,
+        experimentalForceLongPolling: true,
       },
       firebaseConfig.firestoreDatabaseId,
     );
@@ -63,7 +68,7 @@ function createPersistentFirestore(): Firestore {
       return initializeFirestore(
         app,
         {
-          experimentalAutoDetectLongPolling: true,
+          experimentalForceLongPolling: true,
         },
         firebaseConfig.firestoreDatabaseId,
       );
@@ -136,9 +141,21 @@ export async function testFirestoreConnection(): Promise<boolean> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Firestore connection offline — verify firebase-applet-config.json');
+  } catch (firstError) {
+    if (isFirestoreOfflineError(firstError)) {
+      try {
+        await enableNetwork(db).catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        await getDocFromServer(doc(db, 'test', 'connection'));
+        return true;
+      } catch (retryError) {
+        if (isFirestoreOfflineError(retryError)) {
+          console.warn(
+            'Firestore backend temporarily unreachable — continuing with local cache until connection recovers.',
+          );
+        }
+        return false;
+      }
     }
     return false;
   }

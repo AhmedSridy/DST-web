@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   Bell,
@@ -10,6 +10,7 @@ import {
   Clock,
   FileSearch,
   LayoutDashboard,
+  ListChecks,
   LogOut,
   Menu,
   Moon,
@@ -34,6 +35,11 @@ import { ToastContainer } from './components/ToastContainer.tsx';
 const DailyDisbursementSheet = lazy(() =>
   import('./components/DailyDisbursementSheet.tsx').then((m) => ({
     default: m.DailyDisbursementSheet,
+  })),
+);
+const FieldTasksView = lazy(() =>
+  import('./components/FieldTasksView.tsx').then((m) => ({
+    default: m.FieldTasksView,
   })),
 );
 const BalancesView = lazy(() =>
@@ -79,6 +85,15 @@ import {
   hasPermission,
   ROLE_LABELS_AR,
 } from './utils/rbac.ts';
+import {
+  createDefaultWorkspaceViewState,
+  loadWorkspaceViewState,
+  saveWorkspaceViewState,
+  type AssociationsViewPersistedState,
+  type BalancesViewPersistedState,
+  type SheetViewPersistedState,
+  type WorkspacePersistedViewState,
+} from './utils/viewStatePersistence.ts';
 
 interface NavItem {
   id: string;
@@ -91,6 +106,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'لوحة المؤشرات', icon: LayoutDashboard, permission: 'view_dashboard' },
   { id: 'sheet', label: 'كشف الصرف اليومي', icon: ClipboardList, permission: 'view_dashboard' },
+  { id: 'field_tasks', label: 'المهام اليومية', icon: ListChecks, permission: 'view_dashboard' },
   {
     id: 'balances',
     label: 'الأرصدة',
@@ -137,8 +153,89 @@ const WorkspaceShell: React.FC = () => {
     toggleTheme,
   } = useAppData();
 
-  const [activeTab, setActiveTab] = useState<string>('dashboard');
-  const [assocInitialGovId, setAssocInitialGovId] = useState<string | undefined>(undefined);
+  const visibleGovernorates = useMemo(
+    () => getVisibleGovernorates(profile, governorates),
+    [governorates, profile],
+  );
+  const primaryGovId = visibleGovernorates[0]?.id || 'gov-ismailia';
+  const canViewAnalytics = hasGranularAccess(profile, 'canViewAnalytics');
+
+  const [viewState, setViewState] = useState<WorkspacePersistedViewState>(() =>
+    createDefaultWorkspaceViewState('gov-ismailia', getTodayDateIso()),
+  );
+  const [hydratedUid, setHydratedUid] = useState<string | null>(null);
+  const hydratedUidRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const uid = profile?.uid || null;
+    if (!uid) {
+      hydratedUidRef.current = null;
+      setHydratedUid(null);
+      return;
+    }
+    if (hydratedUidRef.current === uid) return;
+    hydratedUidRef.current = uid;
+    setViewState(loadWorkspaceViewState(uid, primaryGovId, getTodayDateIso()));
+    setHydratedUid(uid);
+  }, [primaryGovId, profile?.uid]);
+
+  useEffect(() => {
+    if (!profile?.uid || hydratedUidRef.current !== profile.uid) return;
+    saveWorkspaceViewState(profile.uid, viewState);
+  }, [profile?.uid, viewState]);
+
+  const activeTab = viewState.activeTab;
+  const setActiveTab = useCallback((nextTab: string) => {
+    setViewState((prev) => (prev.activeTab === nextTab ? prev : { ...prev, activeTab: nextTab }));
+  }, []);
+
+  const handleAssociationsStateChange = useCallback((next: AssociationsViewPersistedState) => {
+    setViewState((prev) => {
+      const cur = prev.associations;
+      if (
+        cur.govId === next.govId &&
+        cur.centerId === next.centerId &&
+        cur.searchQuery === next.searchQuery &&
+        cur.showInactive === next.showInactive &&
+        cur.selectedAssociationId === next.selectedAssociationId
+      ) {
+        return prev;
+      }
+      return { ...prev, associations: next };
+    });
+  }, []);
+
+  const handleBalancesStateChange = useCallback((next: BalancesViewPersistedState) => {
+    setViewState((prev) => {
+      const cur = prev.balances;
+      if (
+        cur.asOfDate === next.asOfDate &&
+        cur.govFilter === next.govFilter &&
+        cur.searchQuery === next.searchQuery &&
+        cur.hideUnrecorded === next.hideUnrecorded &&
+        cur.selectedAssociationId === next.selectedAssociationId
+      ) {
+        return prev;
+      }
+      return { ...prev, balances: next };
+    });
+  }, []);
+
+  const handleSheetStateChange = useCallback((next: SheetViewPersistedState) => {
+    setViewState((prev) => {
+      const cur = prev.sheet;
+      if (
+        cur.govId === next.govId &&
+        cur.date === next.date &&
+        cur.centerFilter === next.centerFilter &&
+        cur.assocSearch === next.assocSearch
+      ) {
+        return prev;
+      }
+      return { ...prev, sheet: next };
+    });
+  }, []);
+
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [analyticsOpen, setAnalyticsOpen] = useState(false);
   const [analyticsInitialTab, setAnalyticsInitialTab] = useState<AnalyticsTabId>('overdue');
@@ -148,13 +245,6 @@ const WorkspaceShell: React.FC = () => {
     overdueCurrentGovCount: 0,
     lowBalanceCount: 0,
   });
-
-  const visibleGovernorates = useMemo(
-    () => getVisibleGovernorates(profile, governorates),
-    [governorates, profile],
-  );
-  const primaryGovId = visibleGovernorates[0]?.id || 'gov-ismailia';
-  const canViewAnalytics = hasGranularAccess(profile, 'canViewAnalytics');
 
   const triggeredInAppStockAlertCount = useMemo(() => {
     if (!profile || stockAlertRules.length === 0) return 0;
@@ -480,6 +570,7 @@ const WorkspaceShell: React.FC = () => {
         {/* Main Viewport */}
         <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 max-w-[1440px]">
           <Suspense
+            key={hydratedUid || 'guest'}
             fallback={
               <div className="py-16 flex items-center justify-center">
                 <div className="text-center space-y-2">
@@ -491,21 +582,71 @@ const WorkspaceShell: React.FC = () => {
               </div>
             }
           >
-            {activeNav?.id === 'dashboard' && <DashboardView onNavigate={setActiveTab} />}
-            {activeNav?.id === 'sheet' && (
-              <DailyDisbursementSheet
-                onManageAssociations={(govId) => {
-                  setAssocInitialGovId(govId);
-                  setActiveTab('associations');
+            {activeNav?.id === 'dashboard' && (
+              <DashboardView
+                onNavigate={setActiveTab}
+                onOpenAssociation={({ associationId, governorateId, isActive }) => {
+                  setViewState((prev) => ({
+                    ...prev,
+                    activeTab: 'associations',
+                    associations: {
+                      ...prev.associations,
+                      govId: governorateId,
+                      centerId: 'all',
+                      searchQuery: '',
+                      showInactive: !isActive ? true : prev.associations.showInactive,
+                      selectedAssociationId: associationId,
+                    },
+                  }));
+                }}
+                onOpenDisbursement={({ governorateId, reportDate, associationName }) => {
+                  setViewState((prev) => ({
+                    ...prev,
+                    activeTab: 'sheet',
+                    sheet: {
+                      ...prev.sheet,
+                      govId: governorateId,
+                      date: reportDate,
+                      centerFilter: 'all',
+                      assocSearch: associationName,
+                    },
+                  }));
                 }}
               />
             )}
-            {activeNav?.id === 'balances' && <BalancesView />}
+            {activeNav?.id === 'sheet' && (
+              <DailyDisbursementSheet
+                persistedState={viewState.sheet}
+                onPersistedStateChange={handleSheetStateChange}
+                onManageAssociations={(govId) => {
+                  setViewState((prev) => ({
+                    ...prev,
+                    activeTab: 'associations',
+                    associations: {
+                      ...prev.associations,
+                      govId,
+                      centerId: 'all',
+                      selectedAssociationId: null,
+                    },
+                  }));
+                }}
+              />
+            )}
+            {activeNav?.id === 'field_tasks' && <FieldTasksView />}
+            {activeNav?.id === 'balances' && (
+              <BalancesView
+                persistedState={viewState.balances}
+                onPersistedStateChange={handleBalancesStateChange}
+              />
+            )}
             {activeNav?.id === 'stock_alerts' && <StockAlertsView />}
             {activeNav?.id === 'tractors' && <TractorsView />}
             {activeNav?.id === 'ai_analysis' && <AiImageAnalysisView />}
             {activeNav?.id === 'associations' && (
-              <AssociationsManagerView initialGovId={assocInitialGovId} />
+              <AssociationsManagerView
+                persistedState={viewState.associations}
+                onPersistedStateChange={handleAssociationsStateChange}
+              />
             )}
             {activeNav?.id === 'approvals' && <ApprovalsAndCentralView />}
             {activeNav?.id === 'reports' && <ReportsCenterView />}

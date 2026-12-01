@@ -43,6 +43,7 @@ import {
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 import { ExportModal } from './ExportModal.tsx';
 import { SheetImageReaderCard } from './SheetImageReaderCard.tsx';
+import type { SheetViewPersistedState } from '../utils/viewStatePersistence.ts';
 
 interface EditableCellState {
   openingBalance: number | null;
@@ -68,10 +69,14 @@ type NumericFieldKey = 'openingBalance' | 'closingBalance' | 'settlementQty';
 
 interface DailyDisbursementSheetProps {
   onManageAssociations?: (governorateId: string) => void;
+  persistedState?: SheetViewPersistedState;
+  onPersistedStateChange?: (next: SheetViewPersistedState) => void;
 }
 
 export const DailyDisbursementSheet: React.FC<DailyDisbursementSheetProps> = ({
   onManageAssociations,
+  persistedState,
+  onPersistedStateChange,
 }) => {
   const { profile } = useAuth();
   const {
@@ -95,12 +100,24 @@ export const DailyDisbursementSheet: React.FC<DailyDisbursementSheetProps> = ({
     [governorates, profile],
   );
 
-  const [selectedGovId, setSelectedGovId] = useState<string>(
-    () => visibleGovernorates[0]?.id || 'gov-ismailia',
+  const [selectedGovId, setSelectedGovId] = useState<string>(() => {
+    if (
+      persistedState?.govId &&
+      visibleGovernorates.some((g) => g.id === persistedState.govId)
+    ) {
+      return persistedState.govId;
+    }
+    return visibleGovernorates[0]?.id || 'gov-ismailia';
+  });
+  const [selectedCenterFilter, setSelectedCenterFilter] = useState<string>(
+    () => persistedState?.centerFilter || 'all',
   );
-  const [selectedCenterFilter, setSelectedCenterFilter] = useState<string>('all');
-  const [assocSearch, setAssocSearch] = useState<string>('');
-  const [selectedDate, setSelectedDate] = useState<string>(getTodayDateIso());
+  const [assocSearch, setAssocSearch] = useState<string>(
+    () => persistedState?.assocSearch || '',
+  );
+  const [selectedDate, setSelectedDate] = useState<string>(
+    () => persistedState?.date || getTodayDateIso(),
+  );
   const [saving, setSaving] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
@@ -118,6 +135,15 @@ export const DailyDisbursementSheet: React.FC<DailyDisbursementSheetProps> = ({
       setSelectedGovId(visibleGovernorates[0].id);
     }
   }, [selectedGovId, visibleGovernorates]);
+
+  useEffect(() => {
+    onPersistedStateChange?.({
+      govId: selectedGovId,
+      date: selectedDate,
+      centerFilter: selectedCenterFilter,
+      assocSearch,
+    });
+  }, [assocSearch, onPersistedStateChange, selectedCenterFilter, selectedDate, selectedGovId]);
 
   useEffect(() => {
     if (undoSecondsLeft <= 0) {

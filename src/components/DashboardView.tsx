@@ -1,15 +1,18 @@
-import React, { useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpLeft,
+  Building2,
   Calendar,
   CheckCircle2,
   ClipboardList,
   Minus,
   Package,
+  Search,
   TrendingDown,
   TrendingUp,
   Truck,
+  X,
 } from 'lucide-react';
 import {
   Bar,
@@ -22,6 +25,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { useAuth } from '../context/AuthContext.tsx';
 import { useAppData } from '../context/AppDataContext.tsx';
 import { getTodayDateIso } from '../data/seedData.ts';
 import {
@@ -29,19 +33,201 @@ import {
   getGovernoratesWithActiveAssociations,
 } from '../utils/analytics.ts';
 import { formatNumberAr } from '../utils/calculations.ts';
-import { STATUS_LABELS_AR } from '../utils/rbac.ts';
+import {
+  searchDashboardRecords,
+  type DashboardSearchHit,
+  type GlobalSearchScope,
+} from '../utils/dashboardGlobalSearch.ts';
+import { getVisibleGovernorates, STATUS_LABELS_AR } from '../utils/rbac.ts';
+
+export interface DashboardOpenAssociationParams {
+  associationId: string;
+  governorateId: string;
+  isActive: boolean;
+}
+
+export interface DashboardOpenDisbursementParams {
+  governorateId: string;
+  reportDate: string;
+  associationName: string;
+}
 
 export const DashboardView: React.FC<{
   onNavigate: (tab: string) => void;
-}> = ({ onNavigate }) => {
+  onOpenAssociation?: (params: DashboardOpenAssociationParams) => void;
+  onOpenDisbursement?: (params: DashboardOpenDisbursementParams) => void;
+}> = ({ onNavigate, onOpenAssociation, onOpenDisbursement }) => {
+  const { profile } = useAuth();
   const {
     governorates,
+    centers,
     associations,
     reports,
     disbursements,
     tractors,
     fertilizerTypes,
   } = useAppData();
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchScope, setSearchScope] = useState<GlobalSearchScope>('all');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [activeResultIndex, setActiveResultIndex] = useState<number>(-1);
+  const searchContainerRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const allowedGovernorateIds = useMemo(() => {
+    const visibleGovs = getVisibleGovernorates(profile, governorates);
+    return new Set(visibleGovs.map((g) => g.id));
+  }, [governorates, profile]);
+
+  const searchResult = useMemo(
+    () =>
+      searchDashboardRecords({
+        query: searchQuery,
+        scope: searchScope,
+        governorates,
+        centers,
+        associations,
+        reports,
+        disbursements,
+        fertilizerTypes,
+        allowedGovernorateIds,
+      }),
+    [
+      allowedGovernorateIds,
+      associations,
+      centers,
+      disbursements,
+      fertilizerTypes,
+      governorates,
+      reports,
+      searchQuery,
+      searchScope,
+    ],
+  );
+
+  const flatHits = useMemo<DashboardSearchHit[]>(
+    () => [...searchResult.associations, ...searchResult.disbursements],
+    [searchResult.associations, searchResult.disbursements],
+  );
+
+  const hasQuery = searchQuery.trim().length > 0;
+  const showResultsPanel = searchOpen && hasQuery;
+
+  useEffect(() => {
+    setActiveResultIndex(flatHits.length > 0 ? 0 : -1);
+  }, [searchQuery, searchScope, flatHits.length]);
+
+  useEffect(() => {
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        searchContainerRef.current &&
+        !searchContainerRef.current.contains(event.target as Node)
+      ) {
+        setSearchOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => document.removeEventListener('mousedown', handlePointerDown);
+  }, []);
+
+  useEffect(() => {
+    const handleGlobalKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const isEditable =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        target?.isContentEditable;
+
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        setSearchOpen(true);
+        return;
+      }
+
+      if (!isEditable && event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        setSearchOpen(true);
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, []);
+
+  const handleSelectHit = useCallback(
+    (hit: DashboardSearchHit) => {
+      setSearchOpen(false);
+      if (hit.kind === 'association') {
+        if (onOpenAssociation) {
+          onOpenAssociation({
+            associationId: hit.association.id,
+            governorateId: hit.association.governorateId,
+            isActive: hit.association.isActive,
+          });
+        } else {
+          onNavigate('associations');
+        }
+        return;
+      }
+
+      if (onOpenDisbursement) {
+        onOpenDisbursement({
+          governorateId: hit.governorateId,
+          reportDate: hit.reportDate,
+          associationName: hit.associationName,
+        });
+      } else {
+        onNavigate('sheet');
+      }
+    },
+    [onNavigate, onOpenAssociation, onOpenDisbursement],
+  );
+
+  const handleSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (searchOpen) {
+        setSearchOpen(false);
+      } else if (searchQuery) {
+        setSearchQuery('');
+      }
+      return;
+    }
+
+    if (!showResultsPanel || flatHits.length === 0) return;
+
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      setActiveResultIndex((prev) => (prev + 1) % flatHits.length);
+      return;
+    }
+
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      setActiveResultIndex((prev) => (prev <= 0 ? flatHits.length - 1 : prev - 1));
+      return;
+    }
+
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      const targetHit = flatHits[activeResultIndex >= 0 ? activeResultIndex : 0];
+      if (targetHit) {
+        handleSelectHit(targetHit);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!showResultsPanel || activeResultIndex < 0) return;
+    const hit = flatHits[activeResultIndex];
+    if (!hit) return;
+    const el = document.getElementById(`dashboard-search-opt-${hit.id}`);
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [activeResultIndex, flatHits, showResultsPanel]);
 
   const metrics = useMemo(() => {
     const totalDisbursed = disbursements.reduce((sum, r) => sum + (r.actualDisbursed ?? 0), 0);
@@ -180,6 +366,348 @@ export const DashboardView: React.FC<{
           </button>
         </div>
       </div>
+
+      {/* Global Organization Search Bar */}
+      <section
+        ref={searchContainerRef}
+        aria-label="البحث السريع في الجمعيات وقيود الصرف"
+        className="relative bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl"
+      >
+        <div className="p-3 sm:p-3.5 flex flex-col lg:flex-row lg:items-center gap-3">
+          <div className="relative flex-1 min-w-0">
+            <Search
+              className="pointer-events-none w-4 h-4 text-slate-400 dark:text-slate-500 absolute right-3.5 top-1/2 -translate-y-1/2"
+              aria-hidden="true"
+            />
+            <input
+              ref={searchInputRef}
+              type="text"
+              role="combobox"
+              aria-label="البحث السريع عن جمعية أو قيد صرف حديث"
+              aria-expanded={showResultsPanel}
+              aria-controls="dashboard-global-search-results"
+              aria-activedescendant={
+                showResultsPanel && activeResultIndex >= 0 && flatHits[activeResultIndex]
+                  ? `dashboard-search-opt-${flatHits[activeResultIndex].id}`
+                  : undefined
+              }
+              aria-autocomplete="list"
+              data-testid="dashboard-global-search-input"
+              value={searchQuery}
+              onFocus={() => setSearchOpen(true)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setSearchOpen(true);
+              }}
+              onKeyDown={handleSearchKeyDown}
+              placeholder="ابحث عن جمعية بالاسم أو الكود أو المحافظة، أو قيد صرف بالتاريخ والصنف..."
+              className="w-full h-11 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 pr-10 pl-20 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:bg-white dark:focus:bg-slate-900 focus:border-emerald-600 dark:focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-600/15 transition-colors"
+            />
+            <div className="absolute left-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
+              {hasQuery ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setSearchOpen(false);
+                    searchInputRef.current?.focus();
+                  }}
+                  aria-label="مسح البحث"
+                  className="inline-flex items-center justify-center w-7 h-7 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              ) : (
+                <kbd
+                  dir="ltr"
+                  className="hidden sm:inline-flex items-center px-1.5 py-0.5 text-[11px] font-mono text-slate-400 dark:text-slate-500 border border-slate-200 dark:border-slate-700 rounded"
+                >
+                  Ctrl+K
+                </kbd>
+              )}
+            </div>
+          </div>
+
+          <div
+            role="group"
+            aria-label="نطاق البحث"
+            className="flex items-center gap-1 shrink-0 overflow-x-auto"
+          >
+            {(
+              [
+                {
+                  id: 'all',
+                  label: 'الكل',
+                  count: searchResult.totalMatched,
+                },
+                {
+                  id: 'associations',
+                  label: 'الجمعيات',
+                  count: searchResult.totalAssociationsMatched,
+                },
+                {
+                  id: 'disbursements',
+                  label: 'الصرف الأخير',
+                  count: searchResult.totalDisbursementsMatched,
+                },
+              ] as const
+            ).map((tab) => {
+              const active = searchScope === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setSearchScope(tab.id);
+                    if (hasQuery) setSearchOpen(true);
+                  }}
+                  data-testid={`dashboard-search-scope-${tab.id}`}
+                  className={`inline-flex items-center gap-1.5 h-10 px-3 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 border ${
+                    active
+                      ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-900 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                      : 'bg-transparent text-slate-600 dark:text-slate-400 border-transparent hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  {hasQuery && (
+                    <span className="font-mono-num tabular-nums text-[11px] opacity-80">
+                      {formatNumberAr(tab.count)}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Live Search Results Panel */}
+        {showResultsPanel && (
+          <div
+            id="dashboard-global-search-results"
+            role="listbox"
+            aria-label="نتائج البحث السريع"
+            data-testid="dashboard-global-search-results"
+            className="border-t border-slate-200 dark:border-slate-800 max-h-[460px] overflow-y-auto"
+          >
+            {flatHits.length === 0 ? (
+              <div className="px-4 py-8 text-center">
+                <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+                  لا توجد نتائج مطابقة لعبارة «{searchQuery.trim()}»
+                </p>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  جرّب البحث باسم جمعية، أو كودها، أو اسم المحافظة، أو صنف السماد (يوريا · نترات · سلفات)، أو تاريخ مثل{' '}
+                  <span className="font-mono-num">{getTodayDateIso()}</span>.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setSearchScope('all');
+                    setSearchOpen(false);
+                    searchInputRef.current?.focus();
+                  }}
+                  className="mt-3 inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline"
+                >
+                  مسح البحث
+                </button>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                {/* Associations Group */}
+                {searchResult.associations.length > 0 && (
+                  <div>
+                    <div className="px-4 py-2 bg-slate-50/90 dark:bg-slate-950/50 flex items-center justify-between gap-2 text-xs font-semibold text-slate-600 dark:text-slate-400">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Building2 className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
+                        الجمعيات التعاونية
+                      </span>
+                      <span className="font-mono-num tabular-nums text-[11px] font-normal">
+                        عرض {formatNumberAr(searchResult.associations.length)} من{' '}
+                        {formatNumberAr(searchResult.totalAssociationsMatched)}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                      {searchResult.associations.map((hit, idx) => {
+                        const isHighlighted = idx === activeResultIndex;
+                        const { urea, nitrate, sulfate } = hit.closingSummary;
+                        const hasAnyBalance =
+                          urea !== null || nitrate !== null || sulfate !== null;
+                        return (
+                          <button
+                            key={hit.id}
+                            id={`dashboard-search-opt-${hit.id}`}
+                            role="option"
+                            aria-selected={isHighlighted}
+                            type="button"
+                            onMouseEnter={() => setActiveResultIndex(idx)}
+                            onClick={() => handleSelectHit(hit)}
+                            className={`w-full text-right px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 transition-colors ${
+                              isHighlighted
+                                ? 'bg-emerald-50/75 dark:bg-emerald-950/40'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                  {hit.association.nameAr}
+                                </span>
+                                {hit.association.code && (
+                                  <span className="text-xs font-mono-num tabular-nums text-slate-500 dark:text-slate-400">
+                                    {hit.association.code}
+                                  </span>
+                                )}
+                                {!hit.association.isActive && (
+                                  <span className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                                    · موقوفة
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 truncate">
+                                محافظة {hit.governorateName}
+                                {hit.centerName ? ` · مركز ${hit.centerName}` : ''}
+                                {hit.association.managerName
+                                  ? ` · المدير: ${hit.association.managerName}`
+                                  : ''}
+                              </p>
+                            </div>
+
+                            <div className="flex items-center justify-between sm:justify-end gap-4 shrink-0">
+                              <div className="text-xs text-slate-600 dark:text-slate-300">
+                                {hasAnyBalance ? (
+                                  <span>
+                                    يوريا{' '}
+                                    <span className="font-mono-num tabular-nums font-semibold text-slate-800 dark:text-slate-100">
+                                      {urea !== null ? formatNumberAr(urea) : '—'}
+                                    </span>
+                                    {' · '}نترات{' '}
+                                    <span className="font-mono-num tabular-nums font-semibold text-slate-800 dark:text-slate-100">
+                                      {nitrate !== null ? formatNumberAr(nitrate) : '—'}
+                                    </span>
+                                    {' · '}سلفات{' '}
+                                    <span className="font-mono-num tabular-nums font-semibold text-slate-800 dark:text-slate-100">
+                                      {sulfate !== null ? formatNumberAr(sulfate) : '—'}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400 dark:text-slate-500">
+                                    لا توجد أرصدة مسجلة
+                                  </span>
+                                )}
+                              </div>
+                              <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                                <span>فتح الصفحة</span>
+                                <ArrowUpLeft className="w-3.5 h-3.5" />
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Recent Disbursements Group */}
+                {searchResult.disbursements.length > 0 && (
+                  <div>
+                    <div className="px-4 py-2 bg-slate-50/90 dark:bg-slate-950/50 flex items-center justify-between gap-2 text-xs font-semibold text-slate-600 dark:text-slate-400">
+                      <span className="inline-flex items-center gap-1.5">
+                        <ClipboardList className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
+                        أحدث قيود الصرف
+                      </span>
+                      <span className="font-mono-num tabular-nums text-[11px] font-normal">
+                        عرض {formatNumberAr(searchResult.disbursements.length)} من{' '}
+                        {formatNumberAr(searchResult.totalDisbursementsMatched)}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                      {searchResult.disbursements.map((hit, idx) => {
+                        const flatIdx = searchResult.associations.length + idx;
+                        const isHighlighted = flatIdx === activeResultIndex;
+                        const row = hit.disbursement;
+                        const hasVariance =
+                          row.variance !== null && Math.abs(row.variance) > 0.001;
+                        return (
+                          <button
+                            key={hit.id}
+                            id={`dashboard-search-opt-${hit.id}`}
+                            role="option"
+                            aria-selected={isHighlighted}
+                            type="button"
+                            onMouseEnter={() => setActiveResultIndex(flatIdx)}
+                            onClick={() => handleSelectHit(hit)}
+                            className={`w-full text-right px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 transition-colors ${
+                              isHighlighted
+                                ? 'bg-emerald-50/75 dark:bg-emerald-950/40'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                  {hit.associationName}
+                                </span>
+                                <span className="text-xs font-semibold text-emerald-800 dark:text-emerald-400">
+                                  · {hit.fertilizerNameAr}
+                                </span>
+                                {hasVariance && (
+                                  <span className="text-xs font-semibold text-amber-700 dark:text-amber-400 font-mono-num tabular-nums">
+                                    · ⚠ فرق {formatNumberAr(row.variance ?? 0)}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 truncate">
+                                <span className="font-mono-num tabular-nums text-slate-700 dark:text-slate-300">
+                                  {hit.reportDate}
+                                </span>
+                                {' · '}محافظة {hit.governorateName}
+                                {' · '}
+                                <span
+                                  className={
+                                    hit.reportStatus === 'approved'
+                                      ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                      : hit.reportStatus === 'rejected'
+                                        ? 'text-rose-600 dark:text-rose-400 font-medium'
+                                        : 'text-amber-700 dark:text-amber-400 font-medium'
+                                  }
+                                >
+                                  {hit.reportStatusLabel}
+                                </span>
+                                {row.varianceReason?.trim() ? ` · ${row.varianceReason.trim()}` : ''}
+                              </p>
+                            </div>
+
+                            <div className="flex items-center justify-between sm:justify-end gap-4 shrink-0">
+                              <div className="text-xs text-slate-600 dark:text-slate-300">
+                                بداية{' '}
+                                <span className="font-mono-num tabular-nums">
+                                  {row.openingBalance !== null ? formatNumberAr(row.openingBalance) : '—'}
+                                </span>
+                                {' · '}منصرف{' '}
+                                <strong className="font-mono-num tabular-nums text-slate-900 dark:text-slate-100">
+                                  {row.actualDisbursed !== null ? formatNumberAr(row.actualDisbursed) : '—'}
+                                </strong>
+                                {' · '}نهاية{' '}
+                                <span className="font-mono-num tabular-nums font-semibold text-slate-800 dark:text-slate-100">
+                                  {row.closingBalance !== null ? formatNumberAr(row.closingBalance) : '—'}
+                                </span>
+                              </div>
+                              <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                                <span>فتح الكشف</span>
+                                <ArrowUpLeft className="w-3.5 h-3.5" />
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
 
       {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

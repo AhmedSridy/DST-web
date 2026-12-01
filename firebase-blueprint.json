@@ -349,6 +349,43 @@
         "status",
         "createdByUid"
       ]
+    },
+    "FieldDailyTask": {
+      "title": "FieldDailyTask",
+      "description": "Daily operational task for field staff with completion state and attached field notes",
+      "type": "object",
+      "properties": {
+        "governorateId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "associationId": { "type": "string", "maxLength": 128 },
+        "taskDate": { "type": "string", "maxLength": 20, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "category": {
+          "type": "string",
+          "enum": ["disbursement_check", "balance_audit", "tractor_inspection", "sheet_upload", "general"],
+          "maxLength": 32
+        },
+        "priority": { "type": "string", "enum": ["normal", "high", "urgent"], "maxLength": 20 },
+        "isCompleted": { "type": "boolean" },
+        "completedAt": { "type": "string", "maxLength": 40 },
+        "completedByUid": { "type": "string", "maxLength": 128 },
+        "completedByName": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "assignedToName": { "type": "string", "maxLength": 120 },
+        "createdByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "governorateId",
+        "taskDate",
+        "title",
+        "category",
+        "priority",
+        "isCompleted",
+        "notes",
+        "createdByUid"
+      ]
     }
   },
   "firestore": {
@@ -427,6 +464,10 @@
     "/stock_alert_rules/{ruleId}": {
       "schema": { "$ref": "#/entities/StockAlertRule" },
       "description": "Per-association fertilizer minimum stock threshold alert rules with dismiss and reset state"
+    },
+    "/field_daily_tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/FieldDailyTask" },
+      "description": "Daily operational tasks for field staff with completion toggle and attached text notes"
     }
   }
 }

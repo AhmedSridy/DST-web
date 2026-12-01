@@ -34,6 +34,9 @@ import type {
   DailyReport,
   DeletedDaySnapshot,
   FertilizerType,
+  FieldDailyTask,
+  FieldTaskCategory,
+  FieldTaskPriority,
   Governorate,
   GovernorateCenter,
   GranularPermissions,
@@ -52,6 +55,11 @@ import type {
   UserRole,
 } from '../types/domain.ts';
 import { validateStockAlertRuleInput } from '../utils/stockAlerts.ts';
+import {
+  sanitizeFieldTaskNotes,
+  validateFieldTaskInput,
+  type FieldTaskInputPayload,
+} from '../utils/fieldTasks.ts';
 import {
   buildExistingDisbursementIdMap,
   deduplicateDisbursementRows,
@@ -545,6 +553,7 @@ export async function fetchBootstrapDataFs(actor: UserProfile): Promise<{
   settings: SystemSettings;
   notifications: AppNotification[];
   stockAlertRules: StockAlertRule[];
+  fieldTasks: FieldDailyTask[];
   auditLogs: AuditLogEntry[];
   users: UserProfile[];
   invites: UserInvite[];
@@ -571,6 +580,7 @@ export async function fetchBootstrapDataFs(actor: UserProfile): Promise<{
     intLogDocs,
     attDocs,
     stockAlertDocs,
+    fieldTaskDocs,
     usersSnap,
     invitesSnap,
     auditSnap,
@@ -590,6 +600,7 @@ export async function fetchBootstrapDataFs(actor: UserProfile): Promise<{
     queryByGovernorates('integration_logs', scopedGovIds),
     queryByGovernorates('images_attachments', scopedGovIds),
     queryByGovernorates('stock_alert_rules', scopedGovIds).catch(() => []),
+    queryByGovernorates('field_daily_tasks', scopedGovIds).catch(() => []),
     actor.role === 'admin' ? listCollectionSafe('users') : Promise.resolve(null),
     actor.role === 'admin' ? listCollectionSafe('user_invites') : Promise.resolve(null),
     actor.role === 'admin' ? listCollectionSafe('audit_logs') : Promise.resolve(null),
@@ -855,6 +866,10 @@ export async function fetchBootstrapDataFs(actor: UserProfile): Promise<{
     .map((d) => normalizeStockAlertRuleDoc(d.id, d.data))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
+  const fieldTasks: FieldDailyTask[] = fieldTaskDocs
+    .map((d) => normalizeFieldDailyTaskDoc(d.id, d.data))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
   return {
     roles,
     fertilizerTypes,
@@ -871,6 +886,7 @@ export async function fetchBootstrapDataFs(actor: UserProfile): Promise<{
     settings,
     notifications,
     stockAlertRules,
+    fieldTasks,
     auditLogs,
     users,
     invites,
@@ -3150,4 +3166,289 @@ export async function deleteStockAlertRuleFs(
   });
   return { auditEntry };
 }
+
+function normalizeFieldDailyTaskDoc(id: string, data: DocumentData): FieldDailyTask {
+  const nowIso = new Date().toISOString();
+  const validCategories: FieldTaskCategory[] = [
+    'disbursement_check',
+    'balance_audit',
+    'tractor_inspection',
+    'sheet_upload',
+    'general',
+  ];
+  const validPriorities: FieldTaskPriority[] = ['normal', 'high', 'urgent'];
+  const rawCategory = String(data.category || 'general') as FieldTaskCategory;
+  const rawPriority = String(data.priority || 'normal') as FieldTaskPriority;
+
+  return {
+    id,
+    governorateId: String(data.governorateId || ''),
+    associationId: typeof data.associationId === 'string' ? data.associationId : '',
+    taskDate: String(data.taskDate || nowIso.slice(0, 10)),
+    title: String(data.title || ''),
+    category: validCategories.includes(rawCategory) ? rawCategory : 'general',
+    priority: validPriorities.includes(rawPriority) ? rawPriority : 'normal',
+    isCompleted: Boolean(data.isCompleted),
+    completedAt: typeof data.completedAt === 'string' ? data.completedAt : null,
+    completedByUid: typeof data.completedByUid === 'string' ? data.completedByUid : null,
+    completedByName: typeof data.completedByName === 'string' ? data.completedByName : '',
+    notes: typeof data.notes === 'string' ? data.notes : '',
+    assignedToName: typeof data.assignedToName === 'string' ? data.assignedToName : '',
+    createdByUid: String(data.createdByUid || ''),
+    createdByName: typeof data.createdByName === 'string' ? data.createdByName : '',
+    createdAt: toIsoString(data.createdAt) || nowIso,
+    updatedAt: toIsoString(data.updatedAt) || nowIso,
+  };
+}
+
+export async function saveFieldTaskFs(
+  input: FieldTaskInputPayload,
+  actor: UserProfile,
+): Promise<{ task: FieldDailyTask; auditEntry: AuditLogEntry }> {
+  if (actor.role === 'viewer') {
+    throw new Error('حساب المشاهدة فقط لا يملك صلاحية إنشاء أو تعديل المهام اليومية.');
+  }
+  if (!canAccessGovernorate(actor, input.governorateId)) {
+    throw new Error('ليس لديك صلاحية الوصول إلى هذه المحافظة.');
+  }
+
+  const validation = validateFieldTaskInput(input);
+  if (!validation.ok) {
+    throw new Error(validation.error);
+  }
+  const clean = validation.value;
+  const nowIso = new Date().toISOString();
+  const isUpdate = Boolean(input.id);
+  const taskId = input.id || makeDocId('ftask');
+  const ref = doc(db, 'field_daily_tasks', taskId);
+
+  try {
+    if (isUpdate) {
+      const existingSnap = await getDoc(ref);
+      if (!existingSnap.exists()) {
+        throw new Error('المهمة المطلوبة غير موجودة.');
+      }
+      const existingTask = normalizeFieldDailyTaskDoc(existingSnap.id, existingSnap.data());
+      await updateDoc(ref, {
+        associationId: clean.associationId,
+        taskDate: clean.taskDate,
+        title: clean.title,
+        category: clean.category,
+        priority: clean.priority,
+        notes: clean.notes,
+        assignedToName: clean.assignedToName,
+        updatedAt: serverTimestamp(),
+      });
+
+      const updated: FieldDailyTask = {
+        ...existingTask,
+        associationId: clean.associationId,
+        taskDate: clean.taskDate,
+        title: clean.title,
+        category: clean.category,
+        priority: clean.priority,
+        notes: clean.notes,
+        assignedToName: clean.assignedToName,
+        updatedAt: nowIso,
+      };
+
+      const auditEntry = await writeAuditLogFs({
+        actor,
+        action: 'UPDATE_FIELD_TASK',
+        entityType: 'field_daily_tasks',
+        entityId: taskId,
+        details: `تعديل المهمة الميدانية: ${updated.title}`,
+        oldValue: { title: existingTask.title, priority: existingTask.priority },
+        newValue: { title: updated.title, priority: updated.priority, notesLength: updated.notes.length },
+      });
+      return { task: updated, auditEntry };
+    }
+
+    const completed = Boolean(input.isCompleted);
+    const payload = {
+      governorateId: clean.governorateId,
+      associationId: clean.associationId,
+      taskDate: clean.taskDate,
+      title: clean.title,
+      category: clean.category,
+      priority: clean.priority,
+      isCompleted: completed,
+      completedAt: completed ? nowIso : null,
+      completedByUid: completed ? actor.uid : null,
+      completedByName: completed ? actor.displayName.slice(0, 120) : '',
+      notes: clean.notes,
+      assignedToName: clean.assignedToName || actor.displayName.slice(0, 120),
+      createdByUid: actor.uid,
+      createdByName: actor.displayName.slice(0, 120),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    await setDoc(ref, payload);
+
+    const created: FieldDailyTask = {
+      id: taskId,
+      governorateId: payload.governorateId,
+      associationId: payload.associationId,
+      taskDate: payload.taskDate,
+      title: payload.title,
+      category: payload.category,
+      priority: payload.priority,
+      isCompleted: payload.isCompleted,
+      completedAt: payload.completedAt,
+      completedByUid: payload.completedByUid,
+      completedByName: payload.completedByName,
+      notes: payload.notes,
+      assignedToName: payload.assignedToName,
+      createdByUid: actor.uid,
+      createdByName: payload.createdByName,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const auditEntry = await writeAuditLogFs({
+      actor,
+      action: 'CREATE_FIELD_TASK',
+      entityType: 'field_daily_tasks',
+      entityId: taskId,
+      details: `إضافة مهمة ميدانية جديدة (${created.taskDate}): ${created.title}`,
+      newValue: {
+        governorateId: created.governorateId,
+        taskDate: created.taskDate,
+        category: created.category,
+        priority: created.priority,
+      },
+    });
+    return { task: created, auditEntry };
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      isUpdate ? OperationType.UPDATE : OperationType.CREATE,
+      `field_daily_tasks/${taskId}`,
+    );
+  }
+}
+
+export async function toggleFieldTaskCompletedFs(
+  task: FieldDailyTask,
+  isCompleted: boolean,
+  actor: UserProfile,
+): Promise<{ updated: FieldDailyTask; auditEntry: AuditLogEntry }> {
+  if (actor.role === 'viewer') {
+    throw new Error('حساب المشاهدة فقط لا يملك صلاحية تحديث حالة المهام.');
+  }
+  if (!canAccessGovernorate(actor, task.governorateId)) {
+    throw new Error('ليس لديك صلاحية الوصول إلى هذه المحافظة.');
+  }
+  const ref = doc(db, 'field_daily_tasks', task.id);
+  const nowIso = new Date().toISOString();
+  const completedAt = isCompleted ? nowIso : null;
+  const completedByUid = isCompleted ? actor.uid : null;
+  const completedByName = isCompleted ? actor.displayName.slice(0, 120) : '';
+
+  try {
+    await updateDoc(ref, {
+      isCompleted,
+      completedAt,
+      completedByUid,
+      completedByName,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `field_daily_tasks/${task.id}`);
+  }
+
+  const updated: FieldDailyTask = {
+    ...task,
+    isCompleted,
+    completedAt,
+    completedByUid,
+    completedByName,
+    updatedAt: nowIso,
+  };
+
+  const auditEntry = await writeAuditLogFs({
+    actor,
+    action: isCompleted ? 'COMPLETE_FIELD_TASK' : 'REOPEN_FIELD_TASK',
+    entityType: 'field_daily_tasks',
+    entityId: task.id,
+    details: `${isCompleted ? 'إتمام المهمة الميدانية' : 'إعادة فتح المهمة الميدانية'}: ${task.title}`,
+    oldValue: { isCompleted: task.isCompleted },
+    newValue: { isCompleted },
+  });
+
+  return { updated, auditEntry };
+}
+
+export async function updateFieldTaskNotesFs(
+  task: FieldDailyTask,
+  rawNotes: string,
+  actor: UserProfile,
+): Promise<{ updated: FieldDailyTask; auditEntry: AuditLogEntry }> {
+  if (actor.role === 'viewer') {
+    throw new Error('حساب المشاهدة فقط لا يملك صلاحية تعديل ملاحظات المهام.');
+  }
+  if (!canAccessGovernorate(actor, task.governorateId)) {
+    throw new Error('ليس لديك صلاحية الوصول إلى هذه المحافظة.');
+  }
+  const cleanNotes = sanitizeFieldTaskNotes(rawNotes);
+  const ref = doc(db, 'field_daily_tasks', task.id);
+  const nowIso = new Date().toISOString();
+
+  try {
+    await updateDoc(ref, {
+      notes: cleanNotes,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `field_daily_tasks/${task.id}`);
+  }
+
+  const updated: FieldDailyTask = {
+    ...task,
+    notes: cleanNotes,
+    updatedAt: nowIso,
+  };
+
+  const auditEntry = await writeAuditLogFs({
+    actor,
+    action: 'UPDATE_FIELD_TASK_NOTES',
+    entityType: 'field_daily_tasks',
+    entityId: task.id,
+    details: `تحديث الملاحظات الميدانية للمهمة: ${task.title}`,
+    oldValue: { notesLength: task.notes.length },
+    newValue: { notesLength: cleanNotes.length },
+  });
+
+  return { updated, auditEntry };
+}
+
+export async function deleteFieldTaskFs(
+  task: FieldDailyTask,
+  actor: UserProfile,
+): Promise<{ auditEntry: AuditLogEntry }> {
+  if (actor.role === 'viewer') {
+    throw new Error('حساب المشاهدة فقط لا يملك صلاحية حذف المهام.');
+  }
+  if (!canAccessGovernorate(actor, task.governorateId)) {
+    throw new Error('ليس لديك صلاحية الوصول إلى هذه المحافظة.');
+  }
+  const ref = doc(db, 'field_daily_tasks', task.id);
+  try {
+    await deleteDoc(ref);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `field_daily_tasks/${task.id}`);
+  }
+
+  const auditEntry = await writeAuditLogFs({
+    actor,
+    action: 'DELETE_FIELD_TASK',
+    entityType: 'field_daily_tasks',
+    entityId: task.id,
+    details: `حذف المهمة الميدانية: ${task.title}`,
+  });
+
+  return { auditEntry };
+}
+
 

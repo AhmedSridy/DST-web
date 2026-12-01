@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronLeft, Download, Search, Warehouse } from 'lucide-react';
+import { ChevronDown, ChevronLeft, Download, Edit3, Search, Warehouse } from 'lucide-react';
 import { useAppData } from '../context/AppDataContext.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
 import { getTodayDateIso } from '../data/seedData.ts';
@@ -8,21 +8,66 @@ import { normalizeArabicName } from '../utils/arabicNormalize.ts';
 import { formatNumberAr } from '../utils/calculations.ts';
 import { exportBalancesToExcel } from '../utils/exportDocuments.ts';
 import { getVisibleGovernorates, hasGranularAccess } from '../utils/rbac.ts';
+import type { BalancesViewPersistedState } from '../utils/viewStatePersistence.ts';
+import { AssociationDetailPanel } from './AssociationDetailPanel.tsx';
 
-export const BalancesView: React.FC = () => {
+interface BalancesViewProps {
+  persistedState?: BalancesViewPersistedState;
+  onPersistedStateChange?: (next: BalancesViewPersistedState) => void;
+}
+
+export const BalancesView: React.FC<BalancesViewProps> = ({
+  persistedState,
+  onPersistedStateChange,
+}) => {
   const { profile } = useAuth();
   const { governorates, associations, reports, disbursements, settings, pushToast } = useAppData();
 
-  const [asOfDate, setAsOfDate] = useState<string>(getTodayDateIso());
-  const [govFilter, setGovFilter] = useState<string>('all');
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [hideUnrecorded, setHideUnrecorded] = useState<boolean>(false);
+  const [asOfDate, setAsOfDate] = useState<string>(
+    () => persistedState?.asOfDate || getTodayDateIso(),
+  );
+  const [govFilter, setGovFilter] = useState<string>(() => persistedState?.govFilter || 'all');
+  const [searchQuery, setSearchQuery] = useState<string>(() => persistedState?.searchQuery || '');
+  const [hideUnrecorded, setHideUnrecorded] = useState<boolean>(() =>
+    Boolean(persistedState?.hideUnrecorded),
+  );
+  const [selectedAssociationId, setSelectedAssociationId] = useState<string | null>(
+    () => persistedState?.selectedAssociationId ?? null,
+  );
   const [expandedGovIds, setExpandedGovIds] = useState<Record<string, boolean>>({});
 
   const visibleGovernorates = useMemo(
     () => getVisibleGovernorates(profile, governorates),
     [governorates, profile],
   );
+  const visibleGovSet = useMemo(
+    () => new Set(visibleGovernorates.map((g) => g.id)),
+    [visibleGovernorates],
+  );
+
+  useEffect(() => {
+    onPersistedStateChange?.({
+      asOfDate,
+      govFilter,
+      searchQuery,
+      hideUnrecorded,
+      selectedAssociationId,
+    });
+  }, [
+    asOfDate,
+    govFilter,
+    hideUnrecorded,
+    onPersistedStateChange,
+    searchQuery,
+    selectedAssociationId,
+  ]);
+
+  const selectedAssociation = useMemo(() => {
+    if (!selectedAssociationId) return null;
+    const found = associations.find((a) => a.id === selectedAssociationId);
+    if (!found || !visibleGovSet.has(found.governorateId)) return null;
+    return found;
+  }, [associations, selectedAssociationId, visibleGovSet]);
 
   const activeGovsWithAssocs = useMemo(
     () => getGovernoratesWithActiveAssociations(visibleGovernorates, associations),
@@ -105,6 +150,7 @@ export const BalancesView: React.FC = () => {
   };
 
   const canExport = hasGranularAccess(profile, 'canExport');
+  const canEdit = hasGranularAccess(profile, 'canEdit');
 
   const handleExport = async () => {
     try {
@@ -122,6 +168,17 @@ export const BalancesView: React.FC = () => {
       });
     }
   };
+
+  if (selectedAssociation) {
+    return (
+      <AssociationDetailPanel
+        association={selectedAssociation}
+        backLabel="العودة إلى قائمة الأرصدة"
+        initialDate={asOfDate}
+        onBack={() => setSelectedAssociationId(null)}
+      />
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -290,18 +347,25 @@ export const BalancesView: React.FC = () => {
                           <th className="px-3 py-2.5 text-center">سلفات</th>
                           <th className="px-3 py-2.5 text-center">الإجمالي</th>
                           <th className="px-3 py-2.5 text-center">آخر تاريخ تحديث</th>
+                          <th className="px-3 py-2.5 text-center">إجراء</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200 dark:divide-slate-700">
                         {gov.associations.map((a) => (
                           <tr key={a.associationId} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
                             <td className="px-3 py-2.5">
-                              <span className="font-semibold text-slate-900 dark:text-slate-100">
-                                {a.associationName}
-                              </span>{' '}
-                              <span className="text-[11px] font-mono-num text-slate-500">
-                                ({a.associationCode})
-                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedAssociationId(a.associationId)}
+                                className="text-right hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors"
+                              >
+                                <span className="font-semibold text-slate-900 dark:text-slate-100 underline decoration-slate-300 dark:decoration-slate-600 underline-offset-4 hover:decoration-emerald-600">
+                                  {a.associationName}
+                                </span>{' '}
+                                <span className="text-[11px] font-mono-num text-slate-500">
+                                  ({a.associationCode})
+                                </span>
+                              </button>
                             </td>
                             <td className="px-3 py-2.5 text-center font-mono-num dark:text-slate-200">
                               {a.urea === null ? '—' : formatNumberAr(a.urea)}
@@ -325,6 +389,17 @@ export const BalancesView: React.FC = () => {
                                   لم يُسجل بعد
                                 </span>
                               )}
+                            </td>
+                            <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                              <button
+                                type="button"
+                                aria-label={`${canEdit ? 'تعديل رصيد' : 'عرض صفحة'} ${a.associationName}`}
+                                onClick={() => setSelectedAssociationId(a.associationId)}
+                                className="inline-flex items-center gap-1 rounded border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 px-2.5 py-1 text-[11px] font-bold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60"
+                              >
+                                <Edit3 className="w-3 h-3" />
+                                <span>{canEdit ? 'تعديل الرصيد' : 'عرض الصفحة'}</span>
+                              </button>
                             </td>
                           </tr>
                         ))}

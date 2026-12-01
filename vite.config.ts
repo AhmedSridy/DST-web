@@ -58,15 +58,32 @@ export default defineConfig(() => {
           clientsClaim: true,
           cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globPatterns: ['**/*.{js,css,ico,png,svg,woff,woff2}'],
           globIgnores: [
+            '**/index.html',
             '**/vendor-exceljs-*.js',
             '**/vendor-jspdf-*.js',
             '**/vendor-html2canvas-*.js',
             '**/vendor-heic-*.js',
             '**/vendor-docx-*.js',
           ],
+          navigateFallback: null,
           runtimeCaching: [
+            {
+              urlPattern: ({ request }) => request.mode === 'navigate',
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'dst-html-pages',
+                networkTimeoutSeconds: 4,
+                expiration: {
+                  maxEntries: 10,
+                  maxAgeSeconds: 60 * 60 * 24 * 7,
+                },
+                cacheableResponse: {
+                  statuses: [200],
+                },
+              },
+            },
             {
               urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
               handler: 'NetworkOnly',
@@ -86,7 +103,6 @@ export default defineConfig(() => {
               },
             },
           ],
-          navigateFallbackDenylist: [/^\/api\//, /^\/assets\//, /^\/dev-sw\.js$/],
         },
         devOptions: {
           enabled: false,
