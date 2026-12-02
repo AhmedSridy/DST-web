@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { sanitizeUiErrorMessage } from '../lib/firebase.ts';
 
 interface State {
   hasError: boolean;
@@ -18,7 +19,7 @@ export class ErrorBoundary extends React.Component<
   static getDerivedStateFromError(error: Error): State {
     return {
       hasError: true,
-      message: error?.message || 'حدث خطأ غير متوقع في واجهة المنظومة.',
+      message: sanitizeUiErrorMessage(error, 'حدث خطأ غير متوقع في واجهة المنظومة.'),
     };
   }
 

@@ -29,6 +29,7 @@ import {
   googleAuthProvider,
   handleFirestoreError,
   OperationType,
+  testFirestoreConnection,
 } from '../lib/firebase.ts';
 import type { GranularPermissions, UserProfile, UserRole } from '../types/domain.ts';
 import { computeInviteId } from '../utils/arabicNormalize.ts';
@@ -44,7 +45,7 @@ import {
   isFirestoreOfflineError,
   isFirestorePermissionError,
 } from '../utils/firestoreOfflineResilience.ts';
-import { loadSessionState, saveSessionState } from '../utils/offlineDb.ts';
+import { clearUserOfflineData, loadSessionState, saveSessionState } from '../utils/offlineDb.ts';
 import { getDefaultGranularPermissions } from '../utils/rbac.ts';
 
 const BOOTSTRAP_ADMIN_EMAIL = 'ahmedsridy@gmail.com';
@@ -138,6 +139,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [authMode, setAuthMode] = useState<'firebase' | 'preview' | 'unauthenticated'>('unauthenticated');
   const [loading, setLoading] = useState(true);
+  const connectionProbeStartedRef = useRef(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
@@ -385,6 +387,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (user) {
+        if (!connectionProbeStartedRef.current) {
+          connectionProbeStartedRef.current = true;
+          void testFirestoreConnection();
+        }
         if (pendingEmailVerificationRef.current && !user.emailVerified) {
           return;
         }
@@ -649,6 +655,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (authMode === 'firebase') {
       await signOut(auth);
     }
+    await clearUserOfflineData();
     await saveSessionState('previewRole', null);
     await saveSessionState('previewUserProfile', null);
     setProfile(null);

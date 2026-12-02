@@ -90,12 +90,26 @@ export function sanitizeExtractedText(input: unknown): string {
     .trim();
 }
 
+const EXTRA_LOCATION_PREFIX_REGEX = /^(قرية|قريه|عزبة|عزبه|كفر|منشية|منشيه|حي|مركز|قطاع)\s+/g;
+
 function stripLeadingCooperativeWords(normalized: string): string {
   let out = normalized;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     out = out.replace(COOPERATIVE_PREFIX_REGEX, '').trim();
   }
   return out;
+}
+
+function stripLocationAndDefiniteWords(normalized: string): string {
+  let out = stripLeadingCooperativeWords(normalized);
+  for (let i = 0; i < 2; i++) {
+    out = out.replace(EXTRA_LOCATION_PREFIX_REGEX, '').trim();
+  }
+  return out
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((tok) => (tok.length >= 4 && tok.startsWith('ال') ? tok.slice(2) : tok))
+    .join(' ');
 }
 
 function diceCoefficient(a: string, b: string): number {
@@ -122,6 +136,117 @@ function diceCoefficient(a: string, b: string): number {
   return (2 * intersection) / (a.length - 1 + (b.length - 1));
 }
 
+function levenshteinSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const m = a.length;
+  const n = b.length;
+  const maxLen = Math.max(m, n);
+  if (maxLen === 0) return 1;
+
+  let prev = new Array<number>(n + 1);
+  let curr = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const chA = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = chA === b.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  return Math.max(0, 1 - prev[n] / maxLen);
+}
+
+function tokenOverlapSimilarity(a: string, b: string): number {
+  const tokensA = a.split(/\s+/).filter((t) => t.length >= 2);
+  const tokensB = b.split(/\s+/).filter((t) => t.length >= 2);
+  if (tokensA.length === 0 || tokensB.length === 0) return 0;
+
+  let matchedSum = 0;
+  for (const ta of tokensA) {
+    let bestTok = 0;
+    for (const tb of tokensB) {
+      if (ta === tb) {
+        bestTok = 1;
+        break;
+      }
+      const sim = levenshteinSimilarity(ta, tb);
+      if (sim >= 0.72 && sim > bestTok) {
+        bestTok = sim;
+      }
+    }
+    matchedSum += bestTok;
+  }
+
+  const recallA = matchedSum / tokensA.length;
+  const recallB = matchedSum / tokensB.length;
+  if (recallA === 0 || recallB === 0) return 0;
+  return (2 * recallA * recallB) / (recallA + recallB);
+}
+
+function scoreAssociationPair(
+  rawClean: string,
+  strippedInput: string,
+  coreInput: string,
+  compactInput: string,
+  assoc: AgriculturalAssociation,
+): number {
+  const normAssoc = normalizeArabicName(assoc.normalizedName || assoc.nameAr);
+  const normCode = normalizeArabicName(assoc.code || '');
+  const strippedAssoc = stripLeadingCooperativeWords(normAssoc);
+  const coreAssoc = stripLocationAndDefiniteWords(normAssoc);
+  const compactAssoc = strippedAssoc.replace(/\s+/g, '');
+  const compactCoreAssoc = coreAssoc.replace(/\s+/g, '');
+  const compactCoreInput = coreInput.replace(/\s+/g, '');
+
+  // 1. Exact matches (name, stripped name, code, or embedded code like "كبريت (SUZ-003)")
+  if (
+    rawClean === normAssoc ||
+    (normCode && (rawClean === normCode || rawClean.includes(normCode))) ||
+    (strippedInput && strippedInput === strippedAssoc) ||
+    (coreInput && coreInput === coreAssoc) ||
+    (compactInput.length >= 3 && (compactInput === compactAssoc || compactCoreInput === compactCoreAssoc))
+  ) {
+    return 1;
+  }
+
+  // 2. Fuzzy character & token similarity (Levenshtein handles 1-char OCR typos on short Arabic words like كبرت vs كبريت)
+  let score = Math.max(
+    diceCoefficient(rawClean, normAssoc),
+    diceCoefficient(strippedInput, strippedAssoc),
+    diceCoefficient(coreInput, coreAssoc),
+    levenshteinSimilarity(strippedInput, strippedAssoc),
+    levenshteinSimilarity(coreInput, coreAssoc),
+    compactInput.length >= 3 && compactAssoc.length >= 3
+      ? levenshteinSimilarity(compactInput, compactAssoc)
+      : 0,
+    compactCoreInput.length >= 3 && compactCoreAssoc.length >= 3
+      ? levenshteinSimilarity(compactCoreInput, compactCoreAssoc)
+      : 0,
+    tokenOverlapSimilarity(coreInput, coreAssoc),
+  );
+
+  // 3. Substring containment weighted gently by length ratio so closer exact names rank higher
+  const checkContains = (shorter: string, longer: string, base: number) => {
+    if (shorter.length >= 3 && longer.includes(shorter)) {
+      const ratio = shorter.length / Math.max(longer.length, 1);
+      score = Math.max(score, Math.min(0.95, base + ratio * 0.08));
+    }
+  };
+  checkContains(strippedInput, strippedAssoc, 0.86);
+  checkContains(strippedAssoc, strippedInput, 0.85);
+  checkContains(coreInput, coreAssoc, 0.84);
+  checkContains(coreAssoc, coreInput, 0.83);
+
+  return score;
+}
+
 export function matchAssociationName(
   rawName: string,
   associations: AgriculturalAssociation[],
@@ -132,41 +257,58 @@ export function matchAssociationName(
   }
 
   const strippedInput = stripLeadingCooperativeWords(clean);
+  const coreInput = stripLocationAndDefiniteWords(clean);
+  const compactInput = strippedInput.replace(/\s+/g, '');
+
   let bestId: string | null = null;
   let bestScore = 0;
 
   for (const assoc of associations) {
-    if (!assoc.isActive) continue;
-    const normAssoc = normalizeArabicName(assoc.normalizedName || assoc.nameAr);
-    const normCode = normalizeArabicName(assoc.code);
-    const strippedAssoc = stripLeadingCooperativeWords(normAssoc);
+    // Treat omitted isActive as active (lightweight API payloads omit optional fields)
+    if (assoc.isActive === false || assoc.active === false) continue;
 
-    if (clean === normAssoc || (normCode && clean === normCode) || strippedInput === strippedAssoc) {
+    const score = scoreAssociationPair(clean, strippedInput, coreInput, compactInput, assoc);
+    if (score >= 1) {
       return { associationId: assoc.id, confidence: 1 };
     }
-
-    let score = Math.max(
-      diceCoefficient(clean, normAssoc),
-      diceCoefficient(strippedInput, strippedAssoc),
-    );
-
-    if (strippedInput.length >= 3 && strippedAssoc.includes(strippedInput)) {
-      score = Math.max(score, 0.88);
-    } else if (strippedAssoc.length >= 3 && strippedInput.includes(strippedAssoc)) {
-      score = Math.max(score, 0.86);
-    }
-
     if (score > bestScore) {
       bestScore = score;
       bestId = assoc.id;
     }
   }
 
-  if (bestScore >= 0.58) {
+  if (bestId && bestScore >= 0.45) {
     return { associationId: bestId, confidence: Number(bestScore.toFixed(2)) };
   }
 
   return { associationId: null, confidence: Number(bestScore.toFixed(2)) };
+}
+
+/**
+ * Resolves the closest matching association for an OCR row:
+ * 1) Matches `extractedName` directly against active associations.
+ * 2) If unmatched and `fallbackHintText` (e.g. page summaryNote mentioning code/name) is provided,
+ *    attempts matching against the hint text as a secondary signal.
+ */
+export function resolveBestAssociationMatch(
+  extractedName: string,
+  associations: AgriculturalAssociation[],
+  fallbackHintText?: string,
+): { associationId: string | null; confidence: number } {
+  const primary = matchAssociationName(extractedName, associations);
+  if (primary.associationId) {
+    return primary;
+  }
+  if (fallbackHintText && fallbackHintText.trim()) {
+    const fromHint = matchAssociationName(fallbackHintText, associations);
+    if (fromHint.associationId) {
+      return {
+        associationId: fromHint.associationId,
+        confidence: Number(Math.min(fromHint.confidence, 0.9).toFixed(2)),
+      };
+    }
+  }
+  return primary;
 }
 
 export const MAX_ASSOCIATION_NAME_LENGTH = 120;

@@ -20,6 +20,16 @@ test('isBlockedIpAddress blocks loopback, private, link-local, metadata, and IPv
   assert.equal(isBlockedIpAddress('fd12:3456::1'), true);
   assert.equal(isBlockedIpAddress('::ffff:127.0.0.1'), true);
   assert.equal(isBlockedIpAddress('::ffff:169.254.169.254'), true);
+  // Expanded / non-compressed & NAT64 / discard / translated IPv6 forms
+  assert.equal(isBlockedIpAddress('0:0:0:0:0:0:0:1'), true);
+  assert.equal(isBlockedIpAddress('0:0:0:0:0:ffff:169.254.169.254'), true);
+  assert.equal(isBlockedIpAddress('::ffff:0:169.254.169.254'), true);
+  assert.equal(isBlockedIpAddress('64:ff9b::169.254.169.254'), true);
+  assert.equal(isBlockedIpAddress('64:ff9b::127.0.0.1'), true);
+  assert.equal(isBlockedIpAddress('64:ff9b:1::1'), true);
+  assert.equal(isBlockedIpAddress('100::1'), true);
+  assert.equal(isBlockedIpAddress('::169.254.169.254'), true);
+  assert.equal(isBlockedIpAddress('2002:7f00:0001::1'), true);
 });
 
 test('isBlockedIpAddress allows public IPv4 and IPv6 addresses', () => {
@@ -27,6 +37,7 @@ test('isBlockedIpAddress allows public IPv4 and IPv6 addresses', () => {
   assert.equal(isBlockedIpAddress('1.1.1.1'), false);
   assert.equal(isBlockedIpAddress('196.219.12.5'), false);
   assert.equal(isBlockedIpAddress('2606:4700:4700::1111'), false);
+  assert.equal(isBlockedIpAddress('2001:4860:4860::8888'), false);
 });
 
 test('validateCentralApiUrlSyntax requires HTTPS and rejects localhost/private IPs/credentials', () => {
@@ -39,6 +50,8 @@ test('validateCentralApiUrlSyntax requires HTTPS and rejects localhost/private I
   assert.equal(validateCentralApiUrlSyntax('https://192.168.1.50/api').ok, false);
   assert.equal(validateCentralApiUrlSyntax('https://169.254.169.254/latest').ok, false);
   assert.equal(validateCentralApiUrlSyntax('https://[::1]/api').ok, false);
+  assert.equal(validateCentralApiUrlSyntax('https://[64:ff9b::169.254.169.254]/latest').ok, false);
+  assert.equal(validateCentralApiUrlSyntax('https://[100::1]/api').ok, false);
   assert.equal(validateCentralApiUrlSyntax('https://user:pass@api.example.com/sync').ok, false);
 
   const valid = validateCentralApiUrlSyntax('https://api.example.gov.eg/v1/fertilizer-reports');

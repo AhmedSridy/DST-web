@@ -140,11 +140,11 @@ export async function sendFixedStockAlertEmail(input: {
       messageId: info.messageId,
     };
   } catch (err: unknown) {
-    const detail = err instanceof Error ? err.message : 'تعذر الاتصال بخادم SMTP.';
+    console.error('[DST SMTP] Email dispatch failed:', err);
     return {
       ok: false,
       status: 'failed',
-      message: `تعذر إرسال البريد الإلكتروني عبر SMTP: ${detail}`.slice(0, 380),
+      message: 'تعذر إرسال البريد الإلكتروني عبر خادم SMTP. يُرجى مراجعة إعدادات الخادم والمحاولة لاحقًا.',
     };
   }
 }

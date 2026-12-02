@@ -80,6 +80,104 @@ function colLetter(colNumber1Based: number): string {
   return letters;
 }
 
+function populateBalancesWorksheet(
+  ws: ExcelJS.Worksheet,
+  balancesSummaries: GovernorateBalanceSummary[],
+  titleText: string,
+  lastUpdateHeader: string,
+): void {
+  ws.mergeCells('A1:G1');
+  ws.getCell('A1').value = titleText;
+  ws.getCell('A1').font = { name: 'Cairo', size: 13, bold: true };
+  ws.getCell('A1').alignment = { horizontal: 'center', vertical: 'middle' };
+  ws.getRow(1).height = 26;
+
+  const headers = ['المحافظة', 'الجمعية', 'يوريا', 'نترات', 'سلفات', 'إجمالي الرصيد', lastUpdateHeader];
+  const headerRow = ws.getRow(3);
+  headers.forEach((h, idx) => {
+    const cell = headerRow.getCell(idx + 1);
+    cell.value = h;
+    cell.font = { name: 'Cairo', size: 10, bold: true };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
+    cell.border = THIN_BORDER;
+    cell.alignment = { horizontal: 'center', vertical: 'middle' };
+  });
+
+  let rowIdx = 4;
+  for (const gov of balancesSummaries) {
+    for (const assoc of gov.associations) {
+      const row = ws.getRow(rowIdx);
+      row.getCell(1).value = gov.governorateName;
+      row.getCell(2).value = `${assoc.associationName} (${assoc.associationCode})`;
+      row.getCell(3).value = assoc.urea;
+      row.getCell(4).value = assoc.nitrate;
+      row.getCell(5).value = assoc.sulfate;
+      row.getCell(6).value = assoc.hasAnyRecord ? { formula: `SUM(C${rowIdx}:E${rowIdx})` } : null;
+      row.getCell(7).value = assoc.lastUpdatedDate || 'لم يُسجل بعد';
+      for (let c = 1; c <= 7; c++) {
+        const cell = row.getCell(c);
+        cell.border = THIN_BORDER;
+        cell.font = { name: 'Cairo', size: 10 };
+        cell.alignment = { horizontal: c <= 2 ? 'right' : 'center', vertical: 'middle' };
+        if (c >= 3 && c <= 6) cell.numFmt = '#,##0.##';
+      }
+      rowIdx++;
+    }
+  }
+  ws.columns.forEach((col, i) => {
+    col.width = i === 1 ? 28 : 16;
+  });
+}
+
+function sortAndTotalSheetRows(sheetRows: SheetExportRowInput[], treatEmptyAsZero: boolean) {
+  const sortedRows = [...sheetRows].sort((a, b) => {
+    const oa = typeof a.association.sortOrder === 'number' ? a.association.sortOrder : Number.MAX_SAFE_INTEGER;
+    const ob = typeof b.association.sortOrder === 'number' ? b.association.sortOrder : Number.MAX_SAFE_INTEGER;
+    return oa !== ob ? oa - ob : a.association.nameAr.localeCompare(b.association.nameAr, 'ar');
+  });
+
+  const totals = {
+    uOpen: 0, nOpen: 0, sOpen: 0,
+    uClose: 0, nClose: 0, sClose: 0,
+    uAct: 0, nAct: 0, sAct: 0,
+    uSettle: 0, nSettle: 0, sSettle: 0,
+    uVar: 0, nVar: 0, sVar: 0,
+  };
+
+  const computedRows = sortedRows.map((item) => {
+    const uCalc = computeDisbursementRow(
+      { openingBalance: item.urea.opening, closingBalance: item.urea.closing, settlementQty: item.urea.settlement },
+      treatEmptyAsZero,
+    );
+    const nCalc = computeDisbursementRow(
+      { openingBalance: item.nitrate.opening, closingBalance: item.nitrate.closing, settlementQty: item.nitrate.settlement },
+      treatEmptyAsZero,
+    );
+    const sCalc = computeDisbursementRow(
+      { openingBalance: item.sulfate.opening, closingBalance: item.sulfate.closing, settlementQty: item.sulfate.settlement },
+      treatEmptyAsZero,
+    );
+    totals.uOpen += item.urea.opening ?? 0;
+    totals.nOpen += item.nitrate.opening ?? 0;
+    totals.sOpen += item.sulfate.opening ?? 0;
+    totals.uClose += item.urea.closing ?? 0;
+    totals.nClose += item.nitrate.closing ?? 0;
+    totals.sClose += item.sulfate.closing ?? 0;
+    totals.uAct += uCalc.actualDisbursed ?? 0;
+    totals.nAct += nCalc.actualDisbursed ?? 0;
+    totals.sAct += sCalc.actualDisbursed ?? 0;
+    totals.uSettle += item.urea.settlement ?? 0;
+    totals.nSettle += item.nitrate.settlement ?? 0;
+    totals.sSettle += item.sulfate.settlement ?? 0;
+    totals.uVar += uCalc.variance ?? 0;
+    totals.nVar += nCalc.variance ?? 0;
+    totals.sVar += sCalc.variance ?? 0;
+    return { item, uCalc, nCalc, sCalc };
+  });
+
+  return { sortedRows, computedRows, totals };
+}
+
 export async function exportToExcel(ctx: ExportDocumentContext): Promise<string> {
   const { default: ExcelJS } = await import('exceljs');
   const wb = new ExcelJS.Workbook();
@@ -353,47 +451,12 @@ export async function exportToExcel(ctx: ExportDocumentContext): Promise<string>
     views: [{ rightToLeft: true, state: 'frozen', ySplit: 3 }],
     pageSetup: { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
   });
-  wsBal.mergeCells('A1:G1');
-  wsBal.getCell('A1').value = `${ctx.organizationNameAr} — أرصدة الجمعيات حتى ${ctx.reportDate}`;
-  wsBal.getCell('A1').font = { name: 'Cairo', size: 13, bold: true };
-  wsBal.getCell('A1').alignment = { horizontal: 'center', vertical: 'middle' };
-  wsBal.getRow(1).height = 26;
-
-  const balHeaders = ['المحافظة', 'الجمعية', 'يوريا', 'نترات', 'سلفات', 'إجمالي الرصيد', 'تاريخ آخر تحديث'];
-  const balHeaderRow = wsBal.getRow(3);
-  balHeaders.forEach((h, idx) => {
-    const cell = balHeaderRow.getCell(idx + 1);
-    cell.value = h;
-    cell.font = { name: 'Cairo', size: 10, bold: true };
-    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
-    cell.border = THIN_BORDER;
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-  });
-
-  let bRowIdx = 4;
-  for (const govSum of ctx.balancesSummaries) {
-    for (const aRow of govSum.associations) {
-      const row = wsBal.getRow(bRowIdx);
-      row.getCell(1).value = govSum.governorateName;
-      row.getCell(2).value = `${aRow.associationName} (${aRow.associationCode})`;
-      row.getCell(3).value = aRow.urea;
-      row.getCell(4).value = aRow.nitrate;
-      row.getCell(5).value = aRow.sulfate;
-      row.getCell(6).value = aRow.hasAnyRecord ? { formula: `SUM(C${bRowIdx}:E${bRowIdx})` } : null;
-      row.getCell(7).value = aRow.lastUpdatedDate || 'لم يُسجل بعد';
-      for (let c = 1; c <= 7; c++) {
-        const cell = row.getCell(c);
-        cell.border = THIN_BORDER;
-        cell.font = { name: 'Cairo', size: 10 };
-        cell.alignment = { horizontal: c <= 2 ? 'right' : 'center', vertical: 'middle' };
-        if (c >= 3 && c <= 6) cell.numFmt = '#,##0.##';
-      }
-      bRowIdx++;
-    }
-  }
-  wsBal.columns.forEach((col, i) => {
-    col.width = i === 1 ? 28 : 16;
-  });
+  populateBalancesWorksheet(
+    wsBal,
+    ctx.balancesSummaries,
+    `${ctx.organizationNameAr} — أرصدة الجمعيات حتى ${ctx.reportDate}`,
+    'تاريخ آخر تحديث',
+  );
 
   const buffer = await wb.xlsx.writeBuffer();
   const filename = buildExportFileName(ctx.governorate.nameAr, ctx.reportDate, 'xlsx');
@@ -418,45 +481,12 @@ export async function exportBalancesToExcel(
     pageSetup: { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
   });
 
-  ws.mergeCells('A1:G1');
-  ws.getCell('A1').value = `${organizationNameAr} — تقرير الأرصدة الختامية حتى تاريخ ${reportDate}`;
-  ws.getCell('A1').font = { name: 'Cairo', size: 13, bold: true };
-  ws.getCell('A1').alignment = { horizontal: 'center', vertical: 'middle' };
-  ws.getRow(1).height = 26;
-
-  const headers = ['المحافظة', 'الجمعية', 'يوريا', 'نترات', 'سلفات', 'إجمالي الرصيد', 'آخر تحديث'];
-  headers.forEach((h, i) => {
-    const cell = ws.getRow(3).getCell(i + 1);
-    cell.value = h;
-    cell.font = { name: 'Cairo', size: 10, bold: true };
-    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
-    cell.border = THIN_BORDER;
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-  });
-
-  let rowIdx = 4;
-  for (const gov of balancesSummaries) {
-    for (const assoc of gov.associations) {
-      const row = ws.getRow(rowIdx);
-      row.getCell(1).value = gov.governorateName;
-      row.getCell(2).value = `${assoc.associationName} (${assoc.associationCode})`;
-      row.getCell(3).value = assoc.urea;
-      row.getCell(4).value = assoc.nitrate;
-      row.getCell(5).value = assoc.sulfate;
-      row.getCell(6).value = assoc.hasAnyRecord ? { formula: `SUM(C${rowIdx}:E${rowIdx})` } : null;
-      row.getCell(7).value = assoc.lastUpdatedDate || 'لم يُسجل بعد';
-      for (let c = 1; c <= 7; c++) {
-        const cell = row.getCell(c);
-        cell.border = THIN_BORDER;
-        cell.font = { name: 'Cairo', size: 10 };
-        cell.alignment = { horizontal: c <= 2 ? 'right' : 'center', vertical: 'middle' };
-      }
-      rowIdx++;
-    }
-  }
-  ws.columns.forEach((col, i) => {
-    col.width = i === 1 ? 28 : 16;
-  });
+  populateBalancesWorksheet(
+    ws,
+    balancesSummaries,
+    `${organizationNameAr} — تقرير الأرصدة الختامية حتى تاريخ ${reportDate}`,
+    'آخر تحديث',
+  );
 
   const buffer = await wb.xlsx.writeBuffer();
   const filename = `أرصدة-الأسمدة-${sanitizeFileSegment(reportDate)}.xlsx`;
@@ -513,11 +543,10 @@ export async function exportToWord(
     return { top: b, bottom: b, left: b, right: b };
   };
 
-  const sortedRows = [...ctx.sheetRows].sort((a, b) => {
-    const oa = typeof a.association.sortOrder === 'number' ? a.association.sortOrder : Number.MAX_SAFE_INTEGER;
-    const ob = typeof b.association.sortOrder === 'number' ? b.association.sortOrder : Number.MAX_SAFE_INTEGER;
-    return oa !== ob ? oa - ob : a.association.nameAr.localeCompare(b.association.nameAr, 'ar');
-  });
+  const { sortedRows, computedRows, totals: docTotals } = sortAndTotalSheetRows(
+    ctx.sheetRows,
+    ctx.treatEmptyAsZero,
+  );
   const children: Array<InstanceType<typeof Paragraph> | InstanceType<typeof Table>> = [
     rtlParagraph(`${ctx.organizationNameAr} — تقرير صرف الأسمدة الزراعية`, {
       bold: true,
@@ -569,43 +598,7 @@ export async function exportToWord(
       ),
     });
 
-    const docTotals = {
-      uOpen: 0, nOpen: 0, sOpen: 0,
-      uClose: 0, nClose: 0, sClose: 0,
-      uAct: 0, nAct: 0, sAct: 0,
-      uSettle: 0, nSettle: 0, sSettle: 0,
-      uVar: 0, nVar: 0, sVar: 0,
-    };
-
-    const dataRows = sortedRows.map((item) => {
-      const uCalc = computeDisbursementRow(
-        { openingBalance: item.urea.opening, closingBalance: item.urea.closing, settlementQty: item.urea.settlement },
-        ctx.treatEmptyAsZero,
-      );
-      const nCalc = computeDisbursementRow(
-        { openingBalance: item.nitrate.opening, closingBalance: item.nitrate.closing, settlementQty: item.nitrate.settlement },
-        ctx.treatEmptyAsZero,
-      );
-      const sCalc = computeDisbursementRow(
-        { openingBalance: item.sulfate.opening, closingBalance: item.sulfate.closing, settlementQty: item.sulfate.settlement },
-        ctx.treatEmptyAsZero,
-      );
-      docTotals.uOpen += item.urea.opening ?? 0;
-      docTotals.nOpen += item.nitrate.opening ?? 0;
-      docTotals.sOpen += item.sulfate.opening ?? 0;
-      docTotals.uClose += item.urea.closing ?? 0;
-      docTotals.nClose += item.nitrate.closing ?? 0;
-      docTotals.sClose += item.sulfate.closing ?? 0;
-      docTotals.uAct += uCalc.actualDisbursed ?? 0;
-      docTotals.nAct += nCalc.actualDisbursed ?? 0;
-      docTotals.sAct += sCalc.actualDisbursed ?? 0;
-      docTotals.uSettle += item.urea.settlement ?? 0;
-      docTotals.nSettle += item.nitrate.settlement ?? 0;
-      docTotals.sSettle += item.sulfate.settlement ?? 0;
-      docTotals.uVar += uCalc.variance ?? 0;
-      docTotals.nVar += nCalc.variance ?? 0;
-      docTotals.sVar += sCalc.variance ?? 0;
-
+    const dataRows = computedRows.map(({ item, uCalc, nCalc, sCalc }) => {
       const anyVar = uCalc.hasVariance || nCalc.hasVariance || sCalc.hasVariance;
       const reason =
         [item.urea.reason, item.nitrate.reason, item.sulfate.reason].filter(Boolean).join(' | ') || '—';
@@ -933,51 +926,14 @@ export async function exportToPdf(
     const chunkSize = 18;
 
     if (scope === 'both' || scope === 'sheet_only') {
-      const sortedPdfRows = [...ctx.sheetRows].sort((a, b) => {
-        const oa = typeof a.association.sortOrder === 'number' ? a.association.sortOrder : Number.MAX_SAFE_INTEGER;
-        const ob = typeof b.association.sortOrder === 'number' ? b.association.sortOrder : Number.MAX_SAFE_INTEGER;
-        return oa !== ob ? oa - ob : a.association.nameAr.localeCompare(b.association.nameAr, 'ar');
-      });
-      const pdfTotals = {
-        uOpen: 0, nOpen: 0, sOpen: 0,
-        uClose: 0, nClose: 0, sClose: 0,
-        uAct: 0, nAct: 0, sAct: 0,
-        uSettle: 0, nSettle: 0, sSettle: 0,
-        uVar: 0, nVar: 0, sVar: 0,
-      };
-      sortedPdfRows.forEach((item) => {
-        const uCalc = computeDisbursementRow(
-          { openingBalance: item.urea.opening, closingBalance: item.urea.closing, settlementQty: item.urea.settlement },
-          ctx.treatEmptyAsZero,
-        );
-        const nCalc = computeDisbursementRow(
-          { openingBalance: item.nitrate.opening, closingBalance: item.nitrate.closing, settlementQty: item.nitrate.settlement },
-          ctx.treatEmptyAsZero,
-        );
-        const sCalc = computeDisbursementRow(
-          { openingBalance: item.sulfate.opening, closingBalance: item.sulfate.closing, settlementQty: item.sulfate.settlement },
-          ctx.treatEmptyAsZero,
-        );
-        pdfTotals.uOpen += item.urea.opening ?? 0;
-        pdfTotals.nOpen += item.nitrate.opening ?? 0;
-        pdfTotals.sOpen += item.sulfate.opening ?? 0;
-        pdfTotals.uClose += item.urea.closing ?? 0;
-        pdfTotals.nClose += item.nitrate.closing ?? 0;
-        pdfTotals.sClose += item.sulfate.closing ?? 0;
-        pdfTotals.uAct += uCalc.actualDisbursed ?? 0;
-        pdfTotals.nAct += nCalc.actualDisbursed ?? 0;
-        pdfTotals.sAct += sCalc.actualDisbursed ?? 0;
-        pdfTotals.uSettle += item.urea.settlement ?? 0;
-        pdfTotals.nSettle += item.nitrate.settlement ?? 0;
-        pdfTotals.sSettle += item.sulfate.settlement ?? 0;
-        pdfTotals.uVar += uCalc.variance ?? 0;
-        pdfTotals.nVar += nCalc.variance ?? 0;
-        pdfTotals.sVar += sCalc.variance ?? 0;
-      });
+      const { computedRows: computedPdfRows, totals: pdfTotals } = sortAndTotalSheetRows(
+        ctx.sheetRows,
+        ctx.treatEmptyAsZero,
+      );
 
-      const totalPages = Math.max(1, Math.ceil(sortedPdfRows.length / chunkSize));
+      const totalPages = Math.max(1, Math.ceil(computedPdfRows.length / chunkSize));
       for (let p = 0; p < totalPages; p++) {
-        const slice = sortedPdfRows.slice(p * chunkSize, (p + 1) * chunkSize);
+        const slice = computedPdfRows.slice(p * chunkSize, (p + 1) * chunkSize);
         const pageDiv = createStyledEl('div', { background: '#fff', color: '#000', direction: 'rtl' });
         pageDiv.appendChild(
           buildPdfHeaderBlock(
@@ -1043,19 +999,7 @@ export async function exportToPdf(
           emptyTr.appendChild(createTableCell('td', 'لا توجد صفوف جمعيات.', { colSpan: 17, padding: '12px' }));
           tbody.appendChild(emptyTr);
         } else {
-          for (const item of slice) {
-            const uCalc = computeDisbursementRow(
-              { openingBalance: item.urea.opening, closingBalance: item.urea.closing, settlementQty: item.urea.settlement },
-              ctx.treatEmptyAsZero,
-            );
-            const nCalc = computeDisbursementRow(
-              { openingBalance: item.nitrate.opening, closingBalance: item.nitrate.closing, settlementQty: item.nitrate.settlement },
-              ctx.treatEmptyAsZero,
-            );
-            const sCalc = computeDisbursementRow(
-              { openingBalance: item.sulfate.opening, closingBalance: item.sulfate.closing, settlementQty: item.sulfate.settlement },
-              ctx.treatEmptyAsZero,
-            );
+          for (const { item, uCalc, nCalc, sCalc } of slice) {
             const anyVar = uCalc.hasVariance || nCalc.hasVariance || sCalc.hasVariance;
             const tr = document.createElement('tr');
             tr.appendChild(
@@ -1091,12 +1035,12 @@ export async function exportToPdf(
         }
         table.appendChild(tbody);
 
-        const isLastSheetPage = p === totalPages - 1 && sortedPdfRows.length > 0;
+        const isLastSheetPage = p === totalPages - 1 && computedPdfRows.length > 0;
         if (isLastSheetPage) {
           const tfoot = document.createElement('tfoot');
           const footTr = document.createElement('tr');
           footTr.appendChild(
-            createTableCell('td', `الإجمالي (${sortedPdfRows.length})`, {
+            createTableCell('td', `الإجمالي (${computedPdfRows.length})`, {
               align: 'right',
               bold: true,
               padding: '5px 6px 7px 6px',

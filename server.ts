@@ -40,6 +40,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const ALLOWED_SECTION_TYPES = new Set<SheetSectionType>([
+  'opening',
+  'closing',
+  'settlement',
+  'full_sheet',
+]);
 
 function makeServerDocId(prefix: string): string {
   return `${prefix}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
@@ -57,6 +63,45 @@ function ocrErrorHttpStatus(code: string): number {
   return 400;
 }
 
+function handleOcrRouteError(
+  res: express.Response,
+  error: unknown,
+  contextLabel: string,
+  fallbackMsg: string,
+): void {
+  if (error instanceof OcrExtractionError) {
+    res.status(ocrErrorHttpStatus(error.code)).json({
+      error: error.message,
+      code: error.code,
+      rawResponseText: error.rawResponseText || '',
+    });
+    return;
+  }
+  console.error(`${contextLabel} unexpected error:`, error);
+  res.status(500).json({ error: fallbackMsg });
+}
+
+const SW_UNREGISTER_SCRIPT = `
+self.addEventListener('install', () => { self.skipWaiting(); });
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    try {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    } catch {}
+    try {
+      await self.registration.unregister();
+    } catch {}
+    try {
+      const clients = await self.clients.matchAll({ type: 'window' });
+      clients.forEach((client) => {
+        if ('navigate' in client) client.navigate(client.url);
+      });
+    } catch {}
+  })());
+});
+`;
+
 async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT || 3000);
@@ -70,6 +115,17 @@ async function startServer() {
       '[DST Server] dist/index.html not found (e.g. cold-start before build); falling back to Vite dev middleware.',
     );
   }
+
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (isProd) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
 
   app.use(express.json({ limit: '10mb' }));
 
@@ -139,37 +195,58 @@ async function startServer() {
         const { imageBase64, mimeType, sectionType, governorateId, associations } = req.body as {
           imageBase64: string;
           mimeType: string;
-          sectionType: SheetSectionType;
+          sectionType?: string;
           governorateId?: string;
           associations?: AgriculturalAssociation[];
         };
+
+        const resolvedSectionType: SheetSectionType = sectionType
+          ? (sectionType as SheetSectionType)
+          : 'full_sheet';
+        if (!ALLOWED_SECTION_TYPES.has(resolvedSectionType)) {
+          res.status(400).json({ error: 'نوع القسم المطلوب قراءته (sectionType) غير صالح.' });
+          return;
+        }
+
+        const cleanGovId = typeof governorateId === 'string' ? governorateId.trim() : '';
+        if (cleanGovId) {
+          if (!DOC_ID_RE.test(cleanGovId)) {
+            res.status(400).json({ error: 'معرّف المحافظة (governorateId) غير صالح.' });
+            return;
+          }
+          const actor = req.userProfile!;
+          if (
+            actor.role !== 'admin' &&
+            actor.governorateIds.length > 0 &&
+            !actor.governorateIds.includes(cleanGovId)
+          ) {
+            res.status(403).json({ error: 'غير مصرح: ليس لديك صلاحية على المحافظة المحددة.' });
+            return;
+          }
+        }
+
         const sourceAssocs =
           Array.isArray(associations) && associations.length > 0
-            ? associations
+            ? associations.slice(0, 90)
             : SEED_ASSOCIATIONS;
-        const scopedAssocs = governorateId
-          ? sourceAssocs.filter((a) => a.governorateId === governorateId)
+        const scopedAssocs = cleanGovId
+          ? sourceAssocs.filter((a) => a && a.governorateId === cleanGovId)
           : sourceAssocs;
 
         const result = await extractSheetNumbersOcr({
           imageBase64,
           mimeType,
-          sectionType: sectionType || 'full_sheet',
+          sectionType: resolvedSectionType,
           associations: scopedAssocs.length ? scopedAssocs : sourceAssocs,
         });
         res.json(result);
       } catch (error: unknown) {
-        if (error instanceof OcrExtractionError) {
-          res.status(ocrErrorHttpStatus(error.code)).json({
-            error: error.message,
-            code: error.code,
-            rawResponseText: error.rawResponseText || '',
-          });
-          return;
-        }
-        res.status(500).json({
-          error: error instanceof Error ? error.message : 'فشلت قراءة أرقام الكشف بالذكاء الاصطناعي.',
-        });
+        handleOcrRouteError(
+          res,
+          error,
+          'OCR extract-sheet-numbers',
+          'فشلت قراءة أرقام الكشف بالذكاء الاصطناعي.',
+        );
       }
     },
   );
@@ -189,6 +266,14 @@ async function startServer() {
           fertilizerNameAr,
           lastRecordedBalance,
         } = req.body;
+        if (typeof associationName !== 'string' || !associationName.trim()) {
+          res.status(400).json({ error: 'اسم الجمعية (associationName) مطلوب.' });
+          return;
+        }
+        if (typeof fertilizerNameAr !== 'string' || !fertilizerNameAr.trim()) {
+          res.status(400).json({ error: 'اسم صنف السماد (fertilizerNameAr) مطلوب.' });
+          return;
+        }
         const result = await analyzeSingleSheetOcr({
           imageBase64,
           mimeType,
@@ -198,17 +283,7 @@ async function startServer() {
         });
         res.json(result);
       } catch (error: unknown) {
-        if (error instanceof OcrExtractionError) {
-          res.status(ocrErrorHttpStatus(error.code)).json({
-            error: error.message,
-            code: error.code,
-            rawResponseText: error.rawResponseText || '',
-          });
-          return;
-        }
-        res.status(500).json({
-          error: error instanceof Error ? error.message : 'فشل تحليل صورة الكشف الفردي.',
-        });
+        handleOcrRouteError(res, error, 'OCR analyze-sheet', 'فشل تحليل صورة الكشف الفردي.');
       }
     },
   );
@@ -232,26 +307,16 @@ async function startServer() {
           mimeType,
           governorates:
             Array.isArray(governorates) && governorates.length > 0
-              ? governorates
+              ? governorates.slice(0, 40)
               : SEED_GOVERNORATES,
           associations:
             Array.isArray(associations) && associations.length > 0
-              ? associations
+              ? associations.slice(0, 90)
               : SEED_ASSOCIATIONS,
         });
         res.json(result);
       } catch (error: unknown) {
-        if (error instanceof OcrExtractionError) {
-          res.status(ocrErrorHttpStatus(error.code)).json({
-            error: error.message,
-            code: error.code,
-            rawResponseText: error.rawResponseText || '',
-          });
-          return;
-        }
-        res.status(500).json({
-          error: error instanceof Error ? error.message : 'فشلت قراءة البوليصة بالذكاء الاصطناعي.',
-        });
+        handleOcrRouteError(res, error, 'OCR extract-manifest', 'فشلت قراءة البوليصة بالذكاء الاصطناعي.');
       }
     },
   );
@@ -516,7 +581,7 @@ async function startServer() {
         }
         console.error('Central sync error:', error);
         res.status(500).json({
-          error: error instanceof Error ? error.message : 'حدث خطأ غير متوقع أثناء الإرسال المركزي.',
+          error: 'حدث خطأ غير متوقع أثناء الإرسال المركزي.',
         });
       }
     },
@@ -683,26 +748,7 @@ async function startServer() {
     app.get('/sw.js', (_req, res) => {
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-      res.send(`
-self.addEventListener('install', () => { self.skipWaiting(); });
-self.addEventListener('activate', (event) => {
-  event.waitUntil((async () => {
-    try {
-      const keys = await caches.keys();
-      await Promise.all(keys.map((k) => caches.delete(k)));
-    } catch {}
-    try {
-      await self.registration.unregister();
-    } catch {}
-    try {
-      const clients = await self.clients.matchAll({ type: 'window' });
-      clients.forEach((client) => {
-        if ('navigate' in client) client.navigate(client.url);
-      });
-    } catch {}
-  })());
-});
-`);
+      res.send(SW_UNREGISTER_SCRIPT);
     });
 
     // Handle /@vite/client cleanly when HMR is disabled to prevent browser WebSocket errors
@@ -754,26 +800,7 @@ export function injectQuery(url) {
     app.get('/dev-sw.js', (_req, res) => {
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-      res.send(`
-self.addEventListener('install', () => { self.skipWaiting(); });
-self.addEventListener('activate', (event) => {
-  event.waitUntil((async () => {
-    try {
-      const keys = await caches.keys();
-      await Promise.all(keys.map((k) => caches.delete(k)));
-    } catch {}
-    try {
-      await self.registration.unregister();
-    } catch {}
-    try {
-      const clients = await self.clients.matchAll({ type: 'window' });
-      clients.forEach((client) => {
-        if ('navigate' in client) client.navigate(client.url);
-      });
-    } catch {}
-  })());
-});
-`);
+      res.send(SW_UNREGISTER_SCRIPT);
     });
 
     app.use(

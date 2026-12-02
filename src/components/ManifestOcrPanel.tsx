@@ -14,6 +14,7 @@ import {
 import { useAppData } from '../context/AppDataContext.tsx';
 import { IS_PREVIEW_MODE_ENABLED, useAuth } from '../context/AuthContext.tsx';
 import type { ManifestOcrExtractedData } from '../types/domain.ts';
+import { matchAssociationName } from '../utils/arabicNormalize.ts';
 import { tonsToBags } from '../utils/calculations.ts';
 import { resizeImageForUpload } from '../utils/imageResize.ts';
 
@@ -66,7 +67,22 @@ export const ManifestOcrPanel: React.FC<ManifestOcrPanelProps> = ({ onApproveFil
         imageBase64: resized.base64,
         mimeType: resized.mimeType,
       });
-      setDraft(extracted);
+      const scopedAssocs = extracted.matchedGovernorateId
+        ? associations.filter((a) => a.governorateId === extracted.matchedGovernorateId && a.isActive !== false)
+        : associations.filter((a) => a.isActive !== false);
+      const validIds = new Set(associations.map((a) => a.id));
+      let matchedAssociationId =
+        extracted.matchedAssociationId && validIds.has(extracted.matchedAssociationId)
+          ? extracted.matchedAssociationId
+          : null;
+      if (!matchedAssociationId && extracted.associationName) {
+        const fallback = matchAssociationName(
+          extracted.associationName,
+          scopedAssocs.length ? scopedAssocs : associations,
+        );
+        matchedAssociationId = fallback.associationId;
+      }
+      setDraft({ ...extracted, matchedAssociationId });
       setZoom(1);
       setReviewOpen(true);
     } catch (error: unknown) {

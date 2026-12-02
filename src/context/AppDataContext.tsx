@@ -86,7 +86,7 @@ import type {
   UserProfile,
   UserRole,
 } from '../types/domain.ts';
-import { getAppCheckToken } from '../lib/firebase.ts';
+import { getAppCheckToken, sanitizeUiErrorMessage } from '../lib/firebase.ts';
 import { addDaysIso } from '../utils/analytics.ts';
 import { stripSensitiveUserFields } from '../utils/disbursementDedup.ts';
 import {
@@ -110,7 +110,9 @@ import {
 import { computeDisbursementRow, computeTractorMetrics } from '../utils/calculations.ts';
 import {
   enqueueOfflineOperation,
+  filterOfflineQueueForActor,
   getOfflineQueue,
+  getUserCacheKey,
   loadCachedSnapshot,
   removeOfflineQueueItem,
   saveCachedSnapshot,
@@ -328,7 +330,30 @@ interface AppDataContextValue extends AppDataState {
 const AppDataContext = createContext<AppDataContextValue | undefined>(undefined);
 
 const PREVIEW_CACHE_KEY = 'dst-preview-state-v4';
-const APP_CACHE_KEY = 'dst-app-state-v4';
+
+function buildEmptyAppState(): AppDataState {
+  return {
+    roles: SEED_ROLES,
+    fertilizerTypes: SEED_FERTILIZER_TYPES,
+    governorates: [],
+    centers: [],
+    villages: [],
+    associations: [],
+    reports: [],
+    disbursements: [],
+    tractors: [],
+    approvals: [],
+    integrationLogs: [],
+    attachments: [],
+    settings: SEED_SYSTEM_SETTINGS,
+    notifications: [],
+    stockAlertRules: [],
+    fieldTasks: [],
+    auditLogs: [],
+    users: [],
+    invites: [],
+  };
+}
 
 function buildInitialSeedState(_currentUser?: UserProfile | null): AppDataState {
   const today = getTodayDateIso();
@@ -403,8 +428,9 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  const persistLocalSnapshot = useCallback(async (nextState: AppDataState) => {
-    await saveCachedSnapshot(APP_CACHE_KEY, nextState);
+  const persistLocalSnapshot = useCallback(async (uid: string, nextState: AppDataState) => {
+    if (!uid) return;
+    await saveCachedSnapshot(getUserCacheKey(uid), nextState);
   }, []);
 
   const apiFetch = useCallback(
@@ -418,10 +444,14 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const refreshData = useCallback(async () => {
-    const queue = await getOfflineQueue();
-    setOfflineQueue(queue);
+    if (authMode === 'unauthenticated' || !profile) {
+      setState(buildEmptyAppState());
+      setOfflineQueue([]);
+      return;
+    }
 
-    if (authMode === 'unauthenticated' || !profile) return;
+    const queue = filterOfflineQueueForActor(await getOfflineQueue(), profile.uid);
+    setOfflineQueue(queue);
 
     if (authMode === 'preview') {
       const cached = await loadCachedSnapshot<AppDataState>(PREVIEW_CACHE_KEY);
@@ -450,24 +480,27 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return;
     }
 
+    const userCacheKey = getUserCacheKey(profile.uid);
     setLoadingData(true);
     try {
       if (!isOnline) {
-        const cached = await loadCachedSnapshot<AppDataState>(APP_CACHE_KEY);
+        const cached = await loadCachedSnapshot<AppDataState>(userCacheKey);
         if (cached) {
           setState({
             ...cached,
             stockAlertRules: Array.isArray(cached.stockAlertRules) ? cached.stockAlertRules : [],
             fieldTasks: Array.isArray(cached.fieldTasks) ? cached.fieldTasks : [],
           });
+        } else {
+          setState(buildEmptyAppState());
         }
         return;
       }
       const data = await fetchBootstrapDataFs(profile);
       setState(data);
-      await persistLocalSnapshot(data);
+      await persistLocalSnapshot(profile.uid, data);
     } catch (error: unknown) {
-      const cached = await loadCachedSnapshot<AppDataState>(APP_CACHE_KEY);
+      const cached = await loadCachedSnapshot<AppDataState>(userCacheKey);
       if (cached) {
         setState({
           ...cached,
@@ -478,7 +511,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       pushToast({
         type: 'warning',
         title: 'استخدام النسخة المخزنة محليًا',
-        description: error instanceof Error ? error.message : 'تعذر تحميل البيانات من Firestore',
+        description: sanitizeUiErrorMessage(error, 'تعذر تحميل البيانات من Firestore'),
       });
     } finally {
       setLoadingData(false);
@@ -509,9 +542,13 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [apiFetch, authMode, isOnline, profile]);
 
   const syncNow = useCallback(async () => {
-    const queue = await getOfflineQueue();
+    if (!profile) {
+      setOfflineQueue([]);
+      return;
+    }
+    const queue = filterOfflineQueueForActor(await getOfflineQueue(), profile.uid);
     setOfflineQueue(queue);
-    if (queue.length === 0 || !isOnline || authMode !== 'firebase' || !profile) return;
+    if (queue.length === 0 || !isOnline || authMode !== 'firebase') return;
 
     setIsSyncing(true);
     try {
@@ -525,7 +562,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       for (const id of result.processedIds) {
         await removeOfflineQueueItem(id);
       }
-      const remaining = await getOfflineQueue();
+      const remaining = filterOfflineQueueForActor(await getOfflineQueue(), profile.uid);
       setOfflineQueue(remaining);
 
       if (result.skippedWarnings.length > 0) {
@@ -547,14 +584,14 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         pushToast({
           type: 'error',
           title: 'تعذرت مزامنة بعض العمليات',
-          description: result.errors[0].error,
+          description: sanitizeUiErrorMessage(result.errors[0].error, 'تعذرت مزامنة بعض العمليات.'),
         });
       }
     } catch (error: unknown) {
       pushToast({
         type: 'error',
         title: 'تعذرت المزامنة',
-        description: error instanceof Error ? error.message : 'حدث خطأ أثناء المزامنة.',
+        description: sanitizeUiErrorMessage(error, 'حدث خطأ أثناء المزامنة.'),
       });
     } finally {
       setIsSyncing(false);
@@ -571,15 +608,16 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (updater: (prev: AppDataState) => AppDataState) => {
       setState((prev) => {
         const next = updater(prev);
-        const key = authMode === 'preview' ? PREVIEW_CACHE_KEY : APP_CACHE_KEY;
-        void saveCachedSnapshot(key, next);
         if (authMode === 'preview') {
+          void saveCachedSnapshot(PREVIEW_CACHE_KEY, next);
           void saveSessionState('localPreviewUsers', next.users);
+        } else if (authMode === 'firebase' && profile?.uid) {
+          void saveCachedSnapshot(getUserCacheKey(profile.uid), next);
         }
         return next;
       });
     },
-    [authMode],
+    [authMode, profile?.uid],
   );
 
   const addAuditEntryLocal = useCallback(
@@ -654,8 +692,12 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     if (authMode === 'firebase' && profile) {
       if (!isOnline) {
-        await enqueueOfflineOperation('save_association', input as unknown as Record<string, unknown>);
-        setOfflineQueue(await getOfflineQueue());
+        await enqueueOfflineOperation(
+          'save_association',
+          input as unknown as Record<string, unknown>,
+          profile.uid,
+        );
+        setOfflineQueue(filterOfflineQueueForActor(await getOfflineQueue(), profile.uid));
       } else {
         const { association: saved, auditEntry } = await saveAssociationFs(
           input,
@@ -1064,8 +1106,12 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     if (authMode === 'firebase' && profile) {
       if (!isOnline) {
-        await enqueueOfflineOperation('save_disbursements', params as unknown as Record<string, unknown>);
-        setOfflineQueue(await getOfflineQueue());
+        await enqueueOfflineOperation(
+          'save_disbursements',
+          params as unknown as Record<string, unknown>,
+          profile.uid,
+        );
+        setOfflineQueue(filterOfflineQueueForActor(await getOfflineQueue(), profile.uid));
       } else {
         const res = await saveDisbursementsBatchFs(
           { ...params, treatEmptyAsZero: state.settings.treatEmptyAsZero },
@@ -1330,8 +1376,12 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     if (authMode === 'firebase' && profile) {
       if (!isOnline) {
-        await enqueueOfflineOperation('create_tractor', input as unknown as Record<string, unknown>);
-        setOfflineQueue(await getOfflineQueue());
+        await enqueueOfflineOperation(
+          'create_tractor',
+          input as unknown as Record<string, unknown>,
+          profile.uid,
+        );
+        setOfflineQueue(filterOfflineQueueForActor(await getOfflineQueue(), profile.uid));
       } else {
         const { tractor, auditEntry } = await createTractorFs(input, profile);
         await commitState((prev) => ({
@@ -1381,8 +1431,8 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const approveTractor = async (tractorId: string) => {
     if (authMode === 'firebase' && profile) {
       if (!isOnline) {
-        await enqueueOfflineOperation('approve_tractor', { tractorId });
-        setOfflineQueue(await getOfflineQueue());
+        await enqueueOfflineOperation('approve_tractor', { tractorId }, profile.uid);
+        setOfflineQueue(filterOfflineQueueForActor(await getOfflineQueue(), profile.uid));
       } else {
         const { tractor, auditEntry } = await approveTractorFs(tractorId, profile);
         await commitState((prev) => ({
@@ -1546,11 +1596,15 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     if (authMode === 'firebase' && profile) {
       if (!isOnline) {
-        await enqueueOfflineOperation('delete_tractor', {
-          tractorId,
-          ...(cleanReason ? { reason: cleanReason } : {}),
-        });
-        setOfflineQueue(await getOfflineQueue());
+        await enqueueOfflineOperation(
+          'delete_tractor',
+          {
+            tractorId,
+            ...(cleanReason ? { reason: cleanReason } : {}),
+          },
+          profile.uid,
+        );
+        setOfflineQueue(filterOfflineQueueForActor(await getOfflineQueue(), profile.uid));
         await commitState((prev) => ({
           ...prev,
           tractors: prev.tractors.filter((t) => t.id !== tractorId),
@@ -1801,8 +1855,12 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     if (authMode === 'firebase') {
       if (!isOnline) {
-        await enqueueOfflineOperation('submit_report_status', { reportId, nextStatus, notes });
-        setOfflineQueue(await getOfflineQueue());
+        await enqueueOfflineOperation(
+          'submit_report_status',
+          { reportId, nextStatus, notes },
+          profile.uid,
+        );
+        setOfflineQueue(filterOfflineQueueForActor(await getOfflineQueue(), profile.uid));
       } else {
         const res = await transitionReportStatusFs({ reportId, nextStatus, notes }, profile);
         await commitState((prev) => ({
@@ -1889,12 +1947,14 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     governorateId: string;
   }) => {
     const govAssocs = state.associations
-      .filter((a) => a.governorateId === params.governorateId && a.isActive)
+      .filter((a) => a.governorateId === params.governorateId && a.isActive !== false)
       .map((a) => ({
         id: a.id,
         nameAr: a.nameAr,
+        normalizedName: a.normalizedName,
         code: a.code,
         governorateId: a.governorateId,
+        isActive: true,
       }));
     return apiFetch<{ rows: SheetOcrExtractedRow[]; summaryNote: string; rawResponseText: string }>(
       '/api/ai/extract-sheet-numbers',
@@ -2083,12 +2143,14 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           code: g.code,
         })),
         associations: state.associations
-          .filter((a) => a.isActive)
+          .filter((a) => a.isActive !== false)
           .map((a) => ({
             id: a.id,
             nameAr: a.nameAr,
+            normalizedName: a.normalizedName,
             code: a.code,
             governorateId: a.governorateId,
+            isActive: true,
           })),
       }),
     });
@@ -2992,7 +3054,14 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setSmtpEmailConfigured(true);
     }
 
-    await recordStockAlertEmailResultFs(item.rule.id, { status, message, sentAt }).catch(() => {});
+    await recordStockAlertEmailResultFs(item.rule.id, { status, message, sentAt }).catch((err) => {
+      console.warn('Failed to persist stock alert email result in Firestore:', err);
+      pushToast({
+        type: 'warning',
+        title: 'تعذر حفظ حالة إرسال البريد سحابيًا',
+        description: 'تم تنفيذ الإرسال لكن تعذر تحديث سجل الحالة في قاعدة البيانات.',
+      });
+    });
     await commitState((prev) => ({
       ...prev,
       stockAlertRules: prev.stockAlertRules.map((r) =>

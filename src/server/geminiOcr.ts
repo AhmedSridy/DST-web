@@ -383,11 +383,21 @@ function toArabicOcrError(error: unknown, rawText?: string): OcrExtractionError 
       rawText,
     );
   }
+  console.error('[DST OCR] Unexpected extraction error:', raw);
   return new OcrExtractionError(
-    `تعذرت قراءة الصورة بالذكاء الاصطناعي: ${sanitizeExtractedText(raw).slice(0, 140)}`,
+    'تعذرت قراءة الصورة بالذكاء الاصطناعي. يُرجى المحاولة مجددًا أو التحقق من وضوح الصورة.',
     'OCR_FAILED',
     rawText,
   );
+}
+
+export function sanitizeOcrPromptText(val: unknown, maxLen = 120): string {
+  return sanitizeExtractedText(typeof val === 'string' ? val : '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[`"<>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
 }
 
 function stripDataUrlPrefix(base64OrDataUrl: string): { base64: string; detectedMime?: string } {
@@ -470,10 +480,13 @@ export async function extractSheetNumbersOcr(params: {
 
   const assocNamesSample = params.associations
     .slice(0, 90)
-    .map((a) => `${a.nameAr} (${a.code})`)
+    .map((a) => {
+      const name = sanitizeOcrPromptText(a?.nameAr, 120);
+      const code = sanitizeOcrPromptText(a?.code, 40);
+      return name ? (code ? `${name} (${code})` : name) : '';
+    })
+    .filter(Boolean)
     .join('، ');
-
-  const isFullSheet = params.sectionType === 'full_sheet';
 
   const sectionHintMap: Record<SheetSectionType, string> = {
     opening: 'بداية اليوم فقط (رصيد افتتاحي)',
@@ -481,10 +494,13 @@ export async function extractSheetNumbersOcr(params: {
     settlement: 'التسوية فقط (المنصرف الدفتري)',
     full_sheet: 'كشف كامل (يضم مجموعات الأعمدة: بداية اليوم، نهاية اليوم، المنصرف إن وُجد، التسوية)',
   };
+  const safeSectionType: SheetSectionType =
+    params.sectionType in sectionHintMap ? params.sectionType : 'full_sheet';
+  const isFullSheet = safeSectionType === 'full_sheet';
 
   const prompt = [
     `أنت مدقق بيانات محاسبية متخصص في قراءة كشوف صرف الأسمدة الزراعية المصرية (المطبوعة أو المكتوبة بخط اليد).`,
-    `نوع الكشف المطلوب قراءته: ${sectionHintMap[params.sectionType]}.`,
+    `نوع الكشف المطلوب قراءته: ${sectionHintMap[safeSectionType]}.`,
     `أسماء الجمعيات المرجعية للمحافظة: ${assocNamesSample}.`,
     ``,
     `قواعد استخراج صارمة جدًا:`,
@@ -590,11 +606,19 @@ export async function extractSheetNumbersOcr(params: {
       );
     }
 
+    const summaryNoteClean = sanitizeExtractedText(parsed.summaryNote || '');
+
     // Track duplicate matched associations across rows
     const matchCounts = new Map<string, number>();
     const interim = rawRows.map((row, idx) => {
       const extractedName = sanitizeExtractedText(row.name || row.associationName || `صف ${idx + 1}`);
-      const match = matchAssociationName(extractedName, params.associations);
+      let match = matchAssociationName(extractedName, params.associations);
+      if (!match.associationId && rawRows.length === 1 && summaryNoteClean) {
+        const noteMatch = matchAssociationName(summaryNoteClean, params.associations);
+        if (noteMatch.associationId) {
+          match = noteMatch;
+        }
+      }
       if (match.associationId) {
         matchCounts.set(match.associationId, (matchCounts.get(match.associationId) || 0) + 1);
       }
@@ -688,6 +712,7 @@ export async function extractSheetNumbersOcr(params: {
         confidence < 0.8 ||
         hasNullCell ||
         !match.associationId ||
+        match.confidence < 0.75 ||
         disbursedMismatchWarnings.length > 0 ||
         duplicateAssociationWarning;
 
@@ -746,9 +771,13 @@ export async function analyzeSingleSheetOcr(params: {
 }> {
   const { base64, effectiveMime } = validateOcrImageInput(params.imageBase64, params.mimeType);
 
+  const safeAssocName = sanitizeOcrPromptText(params.associationName, 120) || 'غير محددة';
+  const safeFertName = sanitizeOcrPromptText(params.fertilizerNameAr, 80) || 'سماد';
+  const safeBalance = Number.isFinite(params.lastRecordedBalance) ? params.lastRecordedBalance : 0;
+
   const prompt = [
-    `اقرأ صورة كشف المخزون الفردي للجمعية الزراعية: "${params.associationName}" لصنف السماد: "${params.fertilizerNameAr}".`,
-    `آخر رصيد مسجل بالنظام للمقارنة هو: ${params.lastRecordedBalance} شيكارة.`,
+    `اقرأ صورة كشف المخزون الفردي للجمعية الزراعية: "${safeAssocName}" لصنف السماد: "${safeFertName}".`,
+    `آخر رصيد مسجل بالنظام للمقارنة هو: ${safeBalance} شيكارة.`,
     `استخرج بداية اليوم، نهاية اليوم، والتسوية بدقة دون تخمين (أرجِع null لأي رقم غير واضح، وحوّل الأرقام العربية ٠-٩ إلى إنجليزية). لا يوجد عمود وارد.`,
   ].join('\n');
 
@@ -812,9 +841,14 @@ export async function extractManifestOcr(params: {
 
   const assocSample = params.associations
     .slice(0, 60)
-    .map((a) => `${a.nameAr}`)
+    .map((a) => sanitizeOcrPromptText(a?.nameAr, 120))
+    .filter(Boolean)
     .join('، ');
-  const govSample = params.governorates.map((g) => g.nameAr).join('، ');
+  const govSample = params.governorates
+    .slice(0, 40)
+    .map((g) => sanitizeOcrPromptText(g?.nameAr, 100))
+    .filter(Boolean)
+    .join('، ');
 
   const prompt = [
     `أنت خبير استخراج بيانات بوالص شحن ونقل الأسمدة الزراعية المصرية.`,

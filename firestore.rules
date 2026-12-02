@@ -74,6 +74,10 @@ service cloud.firestore {
       return isActiveCaller() && hasUserDoc() && userDoc().role in roles;
     }
 
+    function callerEffectiveRole() {
+      return isBootstrappedAdmin() ? 'admin' : userDoc().role;
+    }
+
     function isAllowedReportStatusTransition(oldStatus, newStatus, createdByUid) {
       return isAdmin() || (
         oldStatus != 'approved' && (
@@ -681,6 +685,7 @@ service cloud.firestore {
       );
       allow create: if isValidId(approvalId) && isActiveCaller() && isValidApprovalRecord(incoming()) &&
         incoming().actorUid == request.auth.uid &&
+        incoming().actorRole == callerEffectiveRole() &&
         (!('createdAt' in incoming()) || incoming().createdAt == request.time) && (
           canApproveInGov(incoming().governorateId) ||
           (canEditInGov(incoming().governorateId) && incoming().action in ['submitted', 'reopened'])
@@ -800,6 +805,8 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isValidId(logId) && isActiveCaller() && isValidAuditLog(incoming()) &&
         incoming().actorUid == request.auth.uid &&
+        (!('actorRole' in incoming()) || incoming().actorRole == callerEffectiveRole()) &&
+        (!('actorEmail' in incoming()) || incoming().actorEmail.lower() == request.auth.token.email.lower()) &&
         (!('createdAt' in incoming()) || incoming().createdAt == request.time);
       allow update, delete: if false;
     }
@@ -863,13 +870,15 @@ service cloud.firestore {
         userCanAccessGov(incoming().governorateId) &&
         !hasRole(['viewer']) &&
         incoming().createdByUid == request.auth.uid &&
+        (!('completedByUid' in incoming()) || incoming().completedByUid == null || incoming().completedByUid == request.auth.uid) &&
         (!('createdAt' in incoming()) || incoming().createdAt == request.time) &&
         (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
       allow update: if isValidId(taskId) && isActiveCaller() && isValidFieldDailyTask(incoming()) &&
         incoming().governorateId == existing().governorateId &&
         incoming().createdByUid == existing().createdByUid &&
         (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
-        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) && (
+        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) &&
+        (!incoming().diff(existing()).affectedKeys().hasAny(['completedByUid']) || incoming().completedByUid == null || incoming().completedByUid == request.auth.uid) && (
           isAdmin() ||
           (userCanAccessGov(existing().governorateId) &&
             !hasRole(['viewer']) &&

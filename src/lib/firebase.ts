@@ -134,6 +134,19 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export function sanitizeUiErrorMessage(
+  error: unknown,
+  fallback = 'تعذر إتمام العملية مع قاعدة البيانات السحابية. يُرجى المحاولة مجددًا.',
+): string {
+  const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  if (trimmed.startsWith('{') && (trimmed.includes('"authInfo"') || trimmed.includes('"operationType"'))) {
+    return fallback;
+  }
+  return trimmed;
+}
+
 export async function testFirestoreConnection(): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
@@ -160,5 +173,3 @@ export async function testFirestoreConnection(): Promise<boolean> {
     return false;
   }
 }
-
-void testFirestoreConnection();

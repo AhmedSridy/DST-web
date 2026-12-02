@@ -370,6 +370,7 @@ export interface ManifestOcrExtractedData {
 
 export interface OfflineQueueItem {
   id: string;
+  actorUid?: string;
   operationType:
     | 'save_disbursements'
     | 'create_tractor'

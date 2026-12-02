@@ -5,7 +5,6 @@
  *   firebase emulators:exec --only firestore "npx tsx --test tests/firestore.rules.test.ts"
  */
 import test, { before, after, beforeEach } from 'node:test';
-import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -657,5 +656,125 @@ test('stock_alert_rules: enforces governorate scoping, role permissions, schema,
   // Creator can delete their own rule
   await assertSucceeds(deleteDoc(doc(staffDb, 'stock_alert_rules', 'rule_ism_1')));
 });
+
+test('S6 identity binding: actorRole on approvals/audit_logs, actorEmail on audit_logs, completedByUid on field_daily_tasks', async () => {
+  const staffDb = authedDb('staff_ism', 'staff@dst.test');
+  const supDb = authedDb('sup_ism', 'sup@dst.test');
+
+  // 1) Spoofed actorRole on approvals fails
+  await assertFails(
+    setDoc(doc(staffDb, 'approvals', 'app_spoof_role'), {
+      reportId: 'rep_1',
+      governorateId: 'gov-ismailia',
+      reportDate: '2026-10-10',
+      action: 'submitted',
+      fromStatus: 'draft',
+      toStatus: 'completed',
+      actorUid: 'staff_ism',
+      actorRole: 'admin',
+      createdAt: serverTimestamp(),
+    }),
+  );
+
+  // Authentic actorRole on approvals succeeds
+  await assertSucceeds(
+    setDoc(doc(staffDb, 'approvals', 'app_valid_role'), {
+      reportId: 'rep_1',
+      governorateId: 'gov-ismailia',
+      reportDate: '2026-10-10',
+      action: 'submitted',
+      fromStatus: 'draft',
+      toStatus: 'completed',
+      actorUid: 'staff_ism',
+      actorRole: 'field_staff',
+      createdAt: serverTimestamp(),
+    }),
+  );
+
+  // 2) Spoofed actorRole or actorEmail on audit_logs fails
+  await assertFails(
+    setDoc(doc(staffDb, 'audit_logs', 'aud_spoof_role'), {
+      actorUid: 'staff_ism',
+      actorEmail: 'staff@dst.test',
+      actorRole: 'admin',
+      action: 'TEST_ACTION',
+      entityType: 'daily_reports',
+      entityId: 'rep_1',
+      createdAt: serverTimestamp(),
+    }),
+  );
+
+  await assertFails(
+    setDoc(doc(staffDb, 'audit_logs', 'aud_spoof_email'), {
+      actorUid: 'staff_ism',
+      actorEmail: 'ahmedsridy@gmail.com',
+      actorRole: 'field_staff',
+      action: 'TEST_ACTION',
+      entityType: 'daily_reports',
+      entityId: 'rep_1',
+      createdAt: serverTimestamp(),
+    }),
+  );
+
+  // Authentic audit_logs create succeeds
+  await assertSucceeds(
+    setDoc(doc(staffDb, 'audit_logs', 'aud_valid_1'), {
+      actorUid: 'staff_ism',
+      actorEmail: 'staff@dst.test',
+      actorRole: 'field_staff',
+      action: 'TEST_ACTION',
+      entityType: 'daily_reports',
+      entityId: 'rep_1',
+      createdAt: serverTimestamp(),
+    }),
+  );
+
+  // 3) Spoofed completedByUid on field_daily_tasks create fails
+  const baseTask = {
+    governorateId: 'gov-ismailia',
+    taskDate: '2026-10-10',
+    title: 'متابعة صرف الجمعية',
+    category: 'disbursement_check',
+    priority: 'normal',
+    isCompleted: false,
+    completedAt: null,
+    completedByUid: null,
+    completedByName: '',
+    notes: '',
+    createdByUid: 'staff_ism',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  await assertFails(
+    setDoc(doc(staffDb, 'field_daily_tasks', 'task_spoof_create'), {
+      ...baseTask,
+      isCompleted: true,
+      completedByUid: 'sup_ism',
+    }),
+  );
+
+  // Valid create succeeds
+  await assertSucceeds(setDoc(doc(staffDb, 'field_daily_tasks', 'task_ok_1'), baseTask));
+
+  // Spoofed completedByUid on update fails
+  await assertFails(
+    updateDoc(doc(staffDb, 'field_daily_tasks', 'task_ok_1'), {
+      isCompleted: true,
+      completedByUid: 'sup_ism',
+      updatedAt: serverTimestamp(),
+    }),
+  );
+
+  // Authentic completedByUid == request.auth.uid on update succeeds
+  await assertSucceeds(
+    updateDoc(doc(supDb, 'field_daily_tasks', 'task_ok_1'), {
+      isCompleted: true,
+      completedByUid: 'sup_ism',
+      updatedAt: serverTimestamp(),
+    }),
+  );
+});
+
 
 

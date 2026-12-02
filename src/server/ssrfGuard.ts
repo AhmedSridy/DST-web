@@ -23,9 +23,49 @@ function inIpv4Cidr(ipInt: number, baseIp: string, prefixLen: number): boolean {
   return (ipInt & mask) === (baseInt & mask);
 }
 
+function parseIpv6ToHextets(raw: string): number[] | null {
+  const ip = raw.toLowerCase();
+  const doubleColonParts = ip.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSide = (side: string, allowIpv4Tail: boolean): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (allowIpv4Tail && i === tokens.length - 1 && tok.includes('.')) {
+        const v4Int = ipv4ToInt(tok);
+        if (v4Int === null) return null;
+        out.push((v4Int >>> 16) & 0xffff, v4Int & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        out.push(parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const parts = parseSide(doubleColonParts[0], true);
+    return parts && parts.length === 8 ? parts : null;
+  }
+
+  const left = parseSide(doubleColonParts[0], false);
+  const right = parseSide(doubleColonParts[1], true);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function hextetsToIpv4(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
 /**
  * Returns true if the IPv4 or IPv6 address belongs to loopback, private,
- * link-local, metadata, multicast, CGNAT, or reserved non-public space.
+ * link-local, metadata, multicast, CGNAT, NAT64, discard, or reserved non-public space.
  */
 export function isBlockedIpAddress(rawIp: string): boolean {
   const ip = rawIp.trim().replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
@@ -54,36 +94,57 @@ export function isBlockedIpAddress(rawIp: string): boolean {
     return blockedCidrs.some(([base, prefix]) => inIpv4Cidr(ipInt, base, prefix));
   }
 
-  // IPv6 checks
-  if (ip === '::' || ip === '::1') return true;
-  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
-  if (ip.startsWith('::ffff:')) {
-    const mapped = ip.slice('::ffff:'.length);
-    if (net.isIP(mapped) === 4) {
-      return isBlockedIpAddress(mapped);
-    }
-    const hexMatch = mapped.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-    if (hexMatch) {
-      const hi = parseInt(hexMatch[1], 16);
-      const lo = parseInt(hexMatch[2], 16);
-      const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-      return isBlockedIpAddress(v4);
-    }
-    return true;
+  // Canonical IPv6 8-hextet checks
+  const h = parseIpv6ToHextets(ip);
+  if (!h) return true;
+
+  const isFirst6Zero = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0;
+  // Unspecified ::/128, loopback ::1/128, and deprecated IPv4-compatible ::/96
+  if (isFirst6Zero) return true;
+
+  // IPv4-mapped IPv6 ::ffff:0:0/96
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+    return isBlockedIpAddress(hextetsToIpv4(h[6], h[7]));
   }
 
-  const firstHextet = ip.split(':')[0] || '';
-  const firstVal = parseInt(firstHextet, 16);
-  if (Number.isNaN(firstVal)) return true;
+  // IPv4-translated IPv6 ::ffff:0:0:0/96 (RFC 2765)
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) {
+    return isBlockedIpAddress(hextetsToIpv4(h[6], h[7]));
+  }
+
+  // NAT64 Well-Known Prefix 64:ff9b::/96 (RFC 6052)
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+    return isBlockedIpAddress(hextetsToIpv4(h[6], h[7]));
+  }
+
+  // NAT64 Local-Use Prefix 64:ff9b:1::/48 (RFC 8215)
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001) return true;
+
+  // Discard-Only Prefix 100::/64 (RFC 6666)
+  if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+
+  // 6to4 2002::/16 (embeds IPv4 in h[1], h[2])
+  if (h[0] === 0x2002) {
+    return isBlockedIpAddress(hextetsToIpv4(h[1], h[2]));
+  }
+
+  // Teredo 2001:0000::/32
+  if (h[0] === 0x2001 && h[1] === 0x0000) return true;
+
+  // Benchmarking 2001:2::/48 (RFC 5180)
+  if (h[0] === 0x2001 && h[1] === 0x0002 && h[2] === 0x0000) return true;
+
+  // Documentation 2001:db8::/32 (RFC 3849)
+  if (h[0] === 0x2001 && h[1] === 0x0db8) return true;
 
   // fc00::/7 (Unique Local Addresses: fc00..fdff)
-  if ((firstVal & 0xfe00) === 0xfc00) return true;
+  if ((h[0] & 0xfe00) === 0xfc00) return true;
   // fe80::/10 (Link-local: fe80..febf)
-  if ((firstVal & 0xffc0) === 0xfe80) return true;
+  if ((h[0] & 0xffc0) === 0xfe80) return true;
+  // fec0::/10 (Deprecated site-local)
+  if ((h[0] & 0xffc0) === 0xfec0) return true;
   // ff00::/8 (Multicast)
-  if ((firstVal & 0xff00) === 0xff00) return true;
-  // 2001:db8::/32 (Documentation)
-  if (ip.startsWith('2001:db8:') || ip.startsWith('2001:0db8:')) return true;
+  if ((h[0] & 0xff00) === 0xff00) return true;
 
   return false;
 }

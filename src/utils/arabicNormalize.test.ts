@@ -11,6 +11,7 @@ import {
   parseArabicDigits,
   parseOcrNumber,
   previewBulkAssociationLines,
+  resolveBestAssociationMatch,
   sanitizeExtractedText,
   sortAssociationsByOrder,
 } from './arabicNormalize.ts';
@@ -81,6 +82,83 @@ test('matchAssociationName matches normalized Arabic names despite diacritics an
 
   const noMatch = matchAssociationName('اسم غير موجود تماما ١٢٣', associations);
   assert.equal(noMatch.associationId, null);
+});
+
+test('matchAssociationName and resolveBestAssociationMatch auto-select closest association even on lightweight payloads and OCR typos', () => {
+  // Simulates lightweight payloads sent to /api/ai/extract-sheet-numbers where isActive may be omitted
+  const suezAssociations = [
+    {
+      id: 'assoc-suz-1',
+      code: 'SUZ-001',
+      nameAr: 'العمدة (الجناين)',
+      governorateId: 'gov-suez',
+    },
+    {
+      id: 'assoc-suz-2',
+      code: 'SUZ-002',
+      nameAr: 'محمد كريم',
+      governorateId: 'gov-suez',
+    },
+    {
+      id: 'assoc-suz-3',
+      code: 'SUZ-003',
+      nameAr: 'كبريت',
+      governorateId: 'gov-suez',
+    },
+    {
+      id: 'assoc-suz-4',
+      code: 'SUZ-004',
+      nameAr: 'شندورة',
+      governorateId: 'gov-suez',
+    },
+    {
+      id: 'assoc-suz-6',
+      code: 'SUZ-006',
+      nameAr: 'قرية عامر',
+      governorateId: 'gov-suez',
+    },
+    {
+      id: 'assoc-suz-7',
+      code: 'SUZ-007',
+      nameAr: 'الشلوفة',
+      governorateId: 'gov-suez',
+    },
+    {
+      id: 'assoc-suz-inactive',
+      code: 'SUZ-099',
+      nameAr: 'كبريت القديمة',
+      governorateId: 'gov-suez',
+      isActive: false,
+    },
+  ] as unknown as AgriculturalAssociation[];
+
+  // Exact match even when isActive is undefined
+  const exactKabreet = matchAssociationName('كبريت', suezAssociations);
+  assert.equal(exactKabreet.associationId, 'assoc-suz-3');
+  assert.equal(exactKabreet.confidence, 1);
+
+  // 1-char OCR typo on short Arabic name ("كبرت" -> "كبريت")
+  const typoKabreet = matchAssociationName('كبرت', suezAssociations);
+  assert.equal(typoKabreet.associationId, 'assoc-suz-3');
+  assert.ok(typoKabreet.confidence >= 0.75);
+
+  // Embedded code inside extracted text
+  const codeMatch = matchAssociationName('جمعية كبرت (SUZ-003)', suezAssociations);
+  assert.equal(codeMatch.associationId, 'assoc-suz-3');
+  assert.equal(codeMatch.confidence, 1);
+
+  // Missing definite article & location prefix variants
+  assert.equal(matchAssociationName('شلوفة', suezAssociations).associationId, 'assoc-suz-7');
+  assert.equal(matchAssociationName('عامر', suezAssociations).associationId, 'assoc-suz-6');
+  assert.equal(matchAssociationName('العمدة', suezAssociations).associationId, 'assoc-suz-1');
+
+  // Fallback to summaryNote when row name is generic
+  const fallbackMatch = resolveBestAssociationMatch(
+    'صف 1',
+    suezAssociations,
+    'كشف إيصالات ماكينة الصرف لجمعية كبرت (SUZ-003) بتاريخ 01/12/2026',
+  );
+  assert.equal(fallbackMatch.associationId, 'assoc-suz-3');
 });
 
 test('computeAssociationLockId and computeInviteId are deterministic and ASCII-safe', () => {

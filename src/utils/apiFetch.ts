@@ -171,18 +171,11 @@ export async function resilientApiFetch<T>(
         continue;
       }
 
-      const contentType = (res.headers?.get('content-type') || '').toLowerCase();
-      const json = contentType.includes('application/json')
-        ? ((await res.json().catch(() => ({}))) as T & {
-            error?: string;
-            code?: string;
-            rawResponseText?: string;
-          })
-        : ((await res.json().catch(() => ({}))) as T & {
-            error?: string;
-            code?: string;
-            rawResponseText?: string;
-          });
+      const json = (await res.json().catch(() => ({}))) as T & {
+        error?: string;
+        code?: string;
+        rawResponseText?: string;
+      };
 
       if (!res.ok) {
         const message = formatHttpErrorAr(res.status, json.error);

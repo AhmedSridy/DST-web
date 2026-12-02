@@ -5,6 +5,8 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
+  orderBy,
   query,
   runTransaction,
   serverTimestamp,
@@ -88,6 +90,8 @@ import {
 import { db, handleFirestoreError, OperationType } from './firebase.ts';
 
 const SEED_VERSION = 'v5';
+const LOG_COLLECTION_QUERY_LIMIT = 300;
+let seedCheckedThisSession = false;
 
 function toIsoString(val: unknown): string | undefined {
   if (!val) return undefined;
@@ -233,10 +237,14 @@ async function listCollectionSafe(colName: string) {
 async function queryByGovernorates(
   colName: string,
   scopedGovIds: string[] | null,
+  maxLimit?: number,
 ): Promise<Array<{ id: string; data: DocumentData }>> {
   try {
     if (scopedGovIds === null) {
-      const snap = await getDocs(collection(db, colName));
+      const ref = collection(db, colName);
+      const snap = await getDocs(
+        maxLimit ? query(ref, orderBy('createdAt', 'desc'), limit(maxLimit)) : ref,
+      );
       return snap.docs.map((d) => ({ id: d.id, data: d.data() }));
     }
     if (scopedGovIds.length === 0) {
@@ -248,7 +256,11 @@ async function queryByGovernorates(
     }
     const results = await Promise.all(
       chunks.map((chunk) =>
-        getDocs(query(collection(db, colName), where('governorateId', 'in', chunk))),
+        getDocs(
+          maxLimit
+            ? query(collection(db, colName), where('governorateId', 'in', chunk), limit(maxLimit))
+            : query(collection(db, colName), where('governorateId', 'in', chunk)),
+        ),
       ),
     );
     const out: Array<{ id: string; data: DocumentData }> = [];
@@ -366,12 +378,15 @@ async function writeAuditLogFs(params: {
 }
 
 export async function ensureClientSeedDataFs(actor: UserProfile): Promise<void> {
-  if (actor.role !== 'admin') return;
+  if (actor.role !== 'admin' || seedCheckedThisSession) return;
   try {
     const settingsRef = doc(db, 'system_settings', 'global');
     const settingsSnap = await getDoc(settingsRef);
     const currentSeedVersion = settingsSnap.exists() ? settingsSnap.data()?.seedVersion : null;
-    if (currentSeedVersion === SEED_VERSION) return;
+    if (currentSeedVersion === SEED_VERSION) {
+      seedCheckedThisSession = true;
+      return;
+    }
 
     const existingAssocsSnap = await getDocs(collection(db, 'agricultural_associations'));
     const existingAssocMap = new Map(existingAssocsSnap.docs.map((d) => [d.id, d.data()]));
@@ -532,6 +547,7 @@ export async function ensureClientSeedDataFs(actor: UserProfile): Promise<void> 
     ops.push((b) => b.set(settingsRef, sanitizeSystemSettingsForRule(baseSettings)));
 
     await commitBatchedWrites(ops);
+    seedCheckedThisSession = true;
   } catch (error) {
     console.warn('Client Firestore seed sync note:', error);
   }
@@ -596,14 +612,22 @@ export async function fetchBootstrapDataFs(actor: UserProfile): Promise<{
     queryByGovernorates('daily_reports', scopedGovIds),
     queryByGovernorates('daily_disbursements', scopedGovIds),
     queryByGovernorates('tractor_deliveries', scopedGovIds),
-    queryByGovernorates('approvals', scopedGovIds),
-    queryByGovernorates('integration_logs', scopedGovIds),
-    queryByGovernorates('images_attachments', scopedGovIds),
+    queryByGovernorates('approvals', scopedGovIds, LOG_COLLECTION_QUERY_LIMIT),
+    queryByGovernorates('integration_logs', scopedGovIds, LOG_COLLECTION_QUERY_LIMIT),
+    queryByGovernorates('images_attachments', scopedGovIds, LOG_COLLECTION_QUERY_LIMIT),
     queryByGovernorates('stock_alert_rules', scopedGovIds).catch(() => []),
     queryByGovernorates('field_daily_tasks', scopedGovIds).catch(() => []),
     actor.role === 'admin' ? listCollectionSafe('users') : Promise.resolve(null),
     actor.role === 'admin' ? listCollectionSafe('user_invites') : Promise.resolve(null),
-    actor.role === 'admin' ? listCollectionSafe('audit_logs') : Promise.resolve(null),
+    actor.role === 'admin'
+      ? getDocs(
+          query(
+            collection(db, 'audit_logs'),
+            orderBy('createdAt', 'desc'),
+            limit(LOG_COLLECTION_QUERY_LIMIT),
+          ),
+        ).catch((error) => handleFirestoreError(error, OperationType.LIST, 'audit_logs'))
+      : Promise.resolve(null),
   ]);
 
   const roles: RoleDefinition[] =

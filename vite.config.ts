@@ -61,6 +61,7 @@ export default defineConfig(() => {
           globPatterns: ['**/*.{js,css,ico,png,svg,woff,woff2}'],
           globIgnores: [
             '**/index.html',
+            '**/assets/aistudio/**',
             '**/vendor-exceljs-*.js',
             '**/vendor-jspdf-*.js',
             '**/vendor-html2canvas-*.js',

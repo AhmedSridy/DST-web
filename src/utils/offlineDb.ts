@@ -37,6 +37,20 @@ function getDb() {
   return dbPromise;
 }
 
+const APP_CACHE_KEY_PREFIX = 'dst-app-state-v4:';
+
+export function getUserCacheKey(uid: string): string {
+  return `${APP_CACHE_KEY_PREFIX}${uid}`;
+}
+
+export function filterOfflineQueueForActor(
+  items: OfflineQueueItem[],
+  actorUid: string,
+): OfflineQueueItem[] {
+  if (!actorUid) return [];
+  return items.filter((item) => item.actorUid === actorUid);
+}
+
 export async function saveCachedSnapshot<T>(key: string, data: T): Promise<void> {
   try {
     const db = await getDb();
@@ -55,8 +69,18 @@ export async function loadCachedSnapshot<T>(key: string): Promise<T | null> {
     const db = await getDb();
     const record = await db.get('cachedSnapshots', key);
     return (record?.data as T) ?? null;
-  } catch {
+  } catch (err) {
+    console.warn('IndexedDB loadCachedSnapshot warning:', err);
     return null;
+  }
+}
+
+export async function clearCachedSnapshots(): Promise<void> {
+  try {
+    const db = await getDb();
+    await db.clear('cachedSnapshots');
+  } catch (err) {
+    console.warn('IndexedDB clearCachedSnapshots warning:', err);
   }
 }
 
@@ -78,7 +102,8 @@ export async function loadSessionState<T>(key: string): Promise<T | null> {
     const db = await getDb();
     const record = await db.get('sessionState', key);
     return (record?.data as T) ?? null;
-  } catch {
+  } catch (err) {
+    console.warn('IndexedDB loadSessionState warning:', err);
     return null;
   }
 }
@@ -86,10 +111,12 @@ export async function loadSessionState<T>(key: string): Promise<T | null> {
 export async function enqueueOfflineOperation(
   operationType: OfflineQueueItem['operationType'],
   payload: Record<string, unknown>,
+  actorUid?: string,
 ): Promise<OfflineQueueItem> {
   const db = await getDb();
   const item: OfflineQueueItem = {
     id: `oq-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    ...(actorUid ? { actorUid } : {}),
     operationType,
     payload,
     createdAt: new Date().toISOString(),
@@ -104,7 +131,8 @@ export async function getOfflineQueue(): Promise<OfflineQueueItem[]> {
     const db = await getDb();
     const all = await db.getAll('offlineQueue');
     return all.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  } catch {
+  } catch (err) {
+    console.warn('IndexedDB getOfflineQueue warning:', err);
     return [];
   }
 }
@@ -115,6 +143,14 @@ export async function removeOfflineQueueItem(id: string): Promise<void> {
 }
 
 export async function clearOfflineQueue(): Promise<void> {
-  const db = await getDb();
-  await db.clear('offlineQueue');
+  try {
+    const db = await getDb();
+    await db.clear('offlineQueue');
+  } catch (err) {
+    console.warn('IndexedDB clearOfflineQueue warning:', err);
+  }
+}
+
+export async function clearUserOfflineData(): Promise<void> {
+  await Promise.all([clearCachedSnapshots(), clearOfflineQueue()]);
 }

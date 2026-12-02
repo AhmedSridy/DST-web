@@ -39,6 +39,7 @@ import {
   type GlobalSearchScope,
 } from '../utils/dashboardGlobalSearch.ts';
 import { getVisibleGovernorates, STATUS_LABELS_AR } from '../utils/rbac.ts';
+import { WeeklyDisbursementTargetCharts } from './WeeklyDisbursementTargetCharts.tsx';
 
 export interface DashboardOpenAssociationParams {
   associationId: string;
@@ -75,10 +76,14 @@ export const DashboardView: React.FC<{
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  const allowedGovernorateIds = useMemo(() => {
-    const visibleGovs = getVisibleGovernorates(profile, governorates);
-    return new Set(visibleGovs.map((g) => g.id));
-  }, [governorates, profile]);
+  const visibleGovernorates = useMemo(
+    () => getVisibleGovernorates(profile, governorates),
+    [governorates, profile],
+  );
+  const allowedGovernorateIds = useMemo(
+    () => new Set(visibleGovernorates.map((g) => g.id)),
+    [visibleGovernorates],
+  );
 
   const searchResult = useMemo(
     () =>
@@ -774,6 +779,17 @@ export const DashboardView: React.FC<{
           </p>
         </div>
       </div>
+
+      {/* Interactive Weekly Disbursement vs Target Charts (Recharts) */}
+      <WeeklyDisbursementTargetCharts
+        reports={reports}
+        disbursements={disbursements}
+        visibleGovernorates={visibleGovernorates}
+        allowedGovernorateIds={allowedGovernorateIds}
+        todayDate={getTodayDateIso()}
+        scopeUserKey={profile?.uid || 'org'}
+        onNavigateSheet={() => onNavigate('sheet')}
+      />
 
       {/* Today vs Same Day Last Month Comparison Card */}
       <section

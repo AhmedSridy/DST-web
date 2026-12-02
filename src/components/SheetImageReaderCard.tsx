@@ -104,16 +104,35 @@ export const SheetImageReaderCard: React.FC<SheetImageReaderCardProps> = ({
         }
       }
 
+      const validAssocIds = new Set(associations.map((a) => a.id));
+      const matchedMerged = mergedRows.map((r) => {
+        const hasValidServerMatch = Boolean(
+          r.matchedAssociationId && validAssocIds.has(r.matchedAssociationId),
+        );
+        if (hasValidServerMatch) return r;
+
+        let localMatch = matchAssociationName(r.extractedName, associations);
+        if (!localMatch.associationId && mergedRows.length === 1 && notes.length > 0) {
+          localMatch = matchAssociationName(notes.join(' '), associations);
+        }
+        return {
+          ...r,
+          matchedAssociationId: localMatch.associationId,
+          matchConfidence: localMatch.confidence,
+        };
+      });
+
       // Cross-page duplicate association check
       const seenAssocs = new Map<string, number>();
-      for (const r of mergedRows) {
+      for (const r of matchedMerged) {
         if (r.matchedAssociationId) {
           seenAssocs.set(r.matchedAssociationId, (seenAssocs.get(r.matchedAssociationId) || 0) + 1);
         }
       }
-      const normalizedMerged = mergedRows.map((r) => {
+      const normalizedMerged = matchedMerged.map((r) => {
         const dup = Boolean(r.matchedAssociationId && (seenAssocs.get(r.matchedAssociationId) || 0) > 1);
-        const needsReview = r.needsReview || dup;
+        const lowMatchConf = !r.matchedAssociationId || r.matchConfidence < 0.75;
+        const needsReview = r.needsReview || dup || lowMatchConf;
         return {
           ...r,
           duplicateAssociationWarning: dup,
@@ -279,9 +298,34 @@ export const SheetImageReaderCard: React.FC<SheetImageReaderCardProps> = ({
     field: keyof SheetOcrExtractedRow,
     value: string | number | boolean | null,
   ) => {
-    setExtractedRows((prev) =>
-      prev.map((row, i) => (i === idx ? { ...row, [field]: value } : row)),
-    );
+    setExtractedRows((prev) => {
+      const next = prev.map((row, i) => {
+        if (i !== idx) return row;
+        if (field === 'matchedAssociationId') {
+          return {
+            ...row,
+            matchedAssociationId: value as string | null,
+            matchConfidence: value ? 1 : 0,
+          };
+        }
+        return { ...row, [field]: value };
+      });
+      if (field === 'matchedAssociationId') {
+        const counts = new Map<string, number>();
+        for (const r of next) {
+          if (r.matchedAssociationId) {
+            counts.set(r.matchedAssociationId, (counts.get(r.matchedAssociationId) || 0) + 1);
+          }
+        }
+        return next.map((r) => ({
+          ...r,
+          duplicateAssociationWarning: Boolean(
+            r.matchedAssociationId && (counts.get(r.matchedAssociationId) || 0) > 1,
+          ),
+        }));
+      }
+      return next;
+    });
   };
 
   const parseNullableInput = (raw: string): number | null => {
@@ -695,7 +739,9 @@ export const SheetImageReaderCard: React.FC<SheetImageReaderCardProps> = ({
                               }
                               className={`w-full rounded border px-2 py-1 text-xs ${
                                 row.matchedAssociationId
-                                  ? 'border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                                  ? row.matchConfidence < 0.75
+                                    ? 'border-amber-400 bg-amber-50/70 dark:bg-amber-950/40 text-slate-900 dark:text-slate-100'
+                                    : 'border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100'
                                   : 'border-amber-400 bg-amber-50 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200'
                               }`}
                             >
@@ -706,6 +752,18 @@ export const SheetImageReaderCard: React.FC<SheetImageReaderCardProps> = ({
                                 </option>
                               ))}
                             </select>
+                            {row.matchedAssociationId && row.matchConfidence > 0 && row.matchConfidence < 0.95 && (
+                              <div
+                                className={`mt-1 text-[10px] font-medium ${
+                                  row.matchConfidence < 0.75
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : 'text-emerald-700 dark:text-emerald-400'
+                                }`}
+                              >
+                                مطابقة تلقائية ({Math.round(row.matchConfidence * 100)}%)
+                                {row.matchConfidence < 0.75 ? ' — يُرجى التأكد' : ''}
+                              </div>
+                            )}
                           </td>
 
                           {/* Urea, Nitrate, Sulfate 3 fields each (ب / ن / ت) */}

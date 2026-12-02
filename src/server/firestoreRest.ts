@@ -157,35 +157,27 @@ export async function fsRestGetDocument(
   return decodeFirestoreFields(docJson.fields);
 }
 
-export async function fsRestQueryDisbursements(
-  governorateId: string,
-  reportId: string,
+async function fsRestRunEqualQuery(
+  collectionId: string,
+  filters: Array<[fieldPath: string, stringValue: string]>,
+  errorLabel: string,
   idToken: string,
   appCheckToken?: string,
 ): Promise<Array<Record<string, unknown>>> {
   const url = `${FIRESTORE_REST_BASE}:runQuery`;
   const body = {
     structuredQuery: {
-      from: [{ collectionId: 'daily_disbursements' }],
+      from: [{ collectionId }],
       where: {
         compositeFilter: {
           op: 'AND',
-          filters: [
-            {
-              fieldFilter: {
-                field: { fieldPath: 'governorateId' },
-                op: 'EQUAL',
-                value: { stringValue: governorateId },
-              },
+          filters: filters.map(([fieldPath, stringValue]) => ({
+            fieldFilter: {
+              field: { fieldPath },
+              op: 'EQUAL',
+              value: { stringValue },
             },
-            {
-              fieldFilter: {
-                field: { fieldPath: 'reportId' },
-                op: 'EQUAL',
-                value: { stringValue: reportId },
-              },
-            },
-          ],
+          })),
         },
       },
     },
@@ -201,7 +193,7 @@ export async function fsRestQueryDisbursements(
   if (!res.ok) {
     const bodyText = await res.text().catch(() => '');
     throw new FirestoreRestError(
-      `Firestore REST runQuery daily_disbursements failed (${res.status}): ${bodyText.slice(0, 200)}`,
+      `Firestore REST runQuery ${errorLabel} failed (${res.status}): ${bodyText.slice(0, 200)}`,
       res.status,
     );
   }
@@ -219,6 +211,24 @@ export async function fsRestQueryDisbursements(
   return results;
 }
 
+export async function fsRestQueryDisbursements(
+  governorateId: string,
+  reportId: string,
+  idToken: string,
+  appCheckToken?: string,
+): Promise<Array<Record<string, unknown>>> {
+  return fsRestRunEqualQuery(
+    'daily_disbursements',
+    [
+      ['governorateId', governorateId],
+      ['reportId', reportId],
+    ],
+    'daily_disbursements',
+    idToken,
+    appCheckToken,
+  );
+}
+
 export async function fsRestQueryAssociationDisbursements(
   governorateId: string,
   associationId: string,
@@ -226,67 +236,17 @@ export async function fsRestQueryAssociationDisbursements(
   idToken: string,
   appCheckToken?: string,
 ): Promise<Array<Record<string, unknown>>> {
-  const url = `${FIRESTORE_REST_BASE}:runQuery`;
-  const body = {
-    structuredQuery: {
-      from: [{ collectionId: 'daily_disbursements' }],
-      where: {
-        compositeFilter: {
-          op: 'AND',
-          filters: [
-            {
-              fieldFilter: {
-                field: { fieldPath: 'governorateId' },
-                op: 'EQUAL',
-                value: { stringValue: governorateId },
-              },
-            },
-            {
-              fieldFilter: {
-                field: { fieldPath: 'associationId' },
-                op: 'EQUAL',
-                value: { stringValue: associationId },
-              },
-            },
-            {
-              fieldFilter: {
-                field: { fieldPath: 'fertilizerCode' },
-                op: 'EQUAL',
-                value: { stringValue: fertilizerCode },
-              },
-            },
-          ],
-        },
-      },
-    },
-  };
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: buildFirestoreRestHeaders(idToken, appCheckToken, true),
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(8000),
-  });
-
-  if (!res.ok) {
-    const bodyText = await res.text().catch(() => '');
-    throw new FirestoreRestError(
-      `Firestore REST runQuery association disbursements failed (${res.status}): ${bodyText.slice(0, 200)}`,
-      res.status,
-    );
-  }
-
-  const rows = (await res.json()) as Array<{ document?: FirestoreDocument }>;
-  const results: Array<Record<string, unknown>> = [];
-  for (const entry of rows) {
-    if (!entry.document) continue;
-    const id = entry.document.name?.split('/').pop() || '';
-    results.push({
-      id,
-      ...decodeFirestoreFields(entry.document.fields),
-    });
-  }
-  return results;
+  return fsRestRunEqualQuery(
+    'daily_disbursements',
+    [
+      ['governorateId', governorateId],
+      ['associationId', associationId],
+      ['fertilizerCode', fertilizerCode],
+    ],
+    'association disbursements',
+    idToken,
+    appCheckToken,
+  );
 }
 
 export interface RestCommitWrite {
