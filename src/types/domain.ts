@@ -342,6 +342,7 @@ export interface SheetOcrExtractedRow {
   sulfateExtractedDisbursed?: number | null;
   disbursedMismatchWarnings?: string[];
   duplicateAssociationWarning?: boolean;
+  mergeConflictWarning?: string;
   confidence: number;
   needsReview: boolean;
   include: boolean;

@@ -28,6 +28,7 @@ import {
   resizeImageForUpload,
   rotateImageDataUrl,
 } from '../utils/imageResize.ts';
+import { mergeMatchedOcrRows } from '../utils/ocrRowMerge.ts';
 
 interface SheetImageReaderCardProps {
   governorateId: string;
@@ -130,24 +131,9 @@ export const SheetImageReaderCard: React.FC<SheetImageReaderCardProps> = ({
         };
       });
 
-      // Cross-page duplicate association check
-      const seenAssocs = new Map<string, number>();
-      for (const r of matchedMerged) {
-        if (r.matchedAssociationId) {
-          seenAssocs.set(r.matchedAssociationId, (seenAssocs.get(r.matchedAssociationId) || 0) + 1);
-        }
-      }
-      const normalizedMerged = matchedMerged.map((r) => {
-        const dup = Boolean(r.matchedAssociationId && (seenAssocs.get(r.matchedAssociationId) || 0) > 1);
-        const lowMatchConf = !r.matchedAssociationId || r.matchConfidence < 0.75;
-        const needsReview = r.needsReview || dup || lowMatchConf;
-        return {
-          ...r,
-          duplicateAssociationWarning: dup,
-          needsReview,
-          include: !needsReview,
-        };
-      });
+      // Deterministic cross-page merge for rows matching the exact same non-null associationId
+      // (conflicting non-null cells stay separate with a manual-review conflict warning; unmatched rows never merge)
+      const normalizedMerged = mergeMatchedOcrRows(matchedMerged, mode);
 
       setExtractedRows(normalizedMerged);
       setSummaryNote(notes.join(' | ') || 'تمت قراءة الصور بنجاح.');
@@ -731,6 +717,7 @@ export const SheetImageReaderCard: React.FC<SheetImageReaderCardProps> = ({
                         row.needsReview ||
                         !row.matchedAssociationId ||
                         Boolean(row.duplicateAssociationWarning) ||
+                        Boolean(row.mergeConflictWarning) ||
                         Boolean(row.disbursedMismatchWarnings?.length);
                       return (
                         <tr
@@ -755,7 +742,12 @@ export const SheetImageReaderCard: React.FC<SheetImageReaderCardProps> = ({
                             {row.pageNumber && (
                               <span className="text-[10px] text-slate-500">صفحة {row.pageNumber}</span>
                             )}
-                            {row.duplicateAssociationWarning && (
+                            {row.mergeConflictWarning && (
+                              <div className="text-[10px] text-rose-700 dark:text-rose-400 font-bold mt-0.5">
+                                ⚠ {row.mergeConflictWarning}
+                              </div>
+                            )}
+                            {row.duplicateAssociationWarning && !row.mergeConflictWarning && (
                               <div className="text-[10px] text-rose-700 dark:text-rose-400 font-bold mt-0.5">
                                 ⚠ جمعية مكررة
                               </div>

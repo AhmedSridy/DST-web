@@ -600,4 +600,154 @@ test('extractSheetNumbersOcr skips partial-extraction Pass 2 when Pass 1 exceeds
   );
 });
 
+test('extractSheetNumbersOcr merges Qaryat Amer 3 receipts (opening 1884, closing 1876, settlement 8) into 1 row without changing prompt', async () => {
+  const associationsWithAmer: AgriculturalAssociation[] = [
+    ...SAMPLE_ASSOCIATIONS,
+    {
+      id: 'assoc-amer',
+      code: 'SUEZ-01',
+      nameAr: 'جمعية قرية عامر',
+      normalizedName: 'قرية عامر',
+      governorateId: 'gov-suez',
+      centerId: 'ctr-suez-1',
+      managerName: 'سعيد',
+      managerPhone: '01000000009',
+      isActive: true,
+    },
+  ];
+
+  const promptsSeen: string[] = [];
+  const res = await extractSheetNumbersOcr({
+    imageBase64: SAMPLE_IMAGE_BASE64,
+    mimeType: 'image/jpeg',
+    sectionType: 'full_sheet',
+    associations: associationsWithAmer,
+    _invokeModelOverride: async (promptText) => {
+      promptsSeen.push(promptText);
+      return JSON.stringify({
+        detectedDocumentCount: 3,
+        summaryNote: 'تحتوي الصورة على 3 إيصالات لجمعية قرية عامر',
+        rows: [
+          {
+            name: 'قرية عامر',
+            s: [1884, 0, 0],
+            e: [null, null, null],
+            p: [null, null, null],
+            t: [null, null, null],
+            conf: 0.95,
+            notes: 'إيصال بداية اليوم — الباقي غير مذكور في هذا الإيصال',
+          },
+          {
+            name: 'قرية عامر',
+            s: [null, null, null],
+            e: [1876, 0, 0],
+            p: [null, null, null],
+            t: [null, null, null],
+            conf: 0.92,
+            notes: 'إيصال نهاية اليوم',
+          },
+          {
+            name: 'جمعية قرية عامر',
+            s: [null, null, null],
+            e: [null, null, null],
+            p: [null, null, null],
+            t: [8, null, null],
+            conf: 0.91,
+            notes: 'إيصال التسوية — نترات وسلفات غير مذكورتين في الإيصال',
+          },
+        ],
+      });
+    },
+  });
+
+  // Model prompt remains unchanged: still instructs separate row per receipt and no merging by the model
+  assert.equal(promptsSeen.length, 1);
+  assert.ok(promptsSeen[0].includes('لا تدمج عدة إيصالات في صف واحد'));
+
+  // Deterministic post-matching merge produces 1 final row for Qaryat Amer
+  assert.equal(res.rows.length, 1);
+  const row = res.rows[0];
+  assert.equal(row.matchedAssociationId, 'assoc-amer');
+  assert.deepEqual([row.ureaOpening, row.nitrateOpening, row.sulfateOpening], [1884, 0, 0]);
+  assert.deepEqual([row.ureaClosing, row.nitrateClosing, row.sulfateClosing], [1876, 0, 0]);
+  assert.deepEqual([row.ureaSettlement, row.nitrateSettlement, row.sulfateSettlement], [8, null, null]);
+  assert.equal(row.confidence, 0.95);
+  assert.equal(row.duplicateAssociationWarning, false);
+  assert.equal(
+    row.notes,
+    'إيصال بداية اليوم — الباقي غير مذكور في هذا الإيصال | إيصال نهاية اليوم | إيصال التسوية — نترات وسلفات غير مذكورتين في الإيصال',
+  );
+  // Real null cells remain on nitrateSettlement/sulfateSettlement -> needsReview=true, include=false
+  assert.equal(row.needsReview, true);
+  assert.equal(row.include, false);
+  // No false shortage warning (all 3 raw receipts were extracted before deterministic merge)
+  assert.equal(res.summaryNote.includes('من أصل ما يبدو أنه'), false);
+});
+
+test('extractSheetNumbersOcr keeps conflicting same-association rows separate with manual review warning and preserves unmatched rows', async () => {
+  const res = await extractSheetNumbersOcr({
+    imageBase64: SAMPLE_IMAGE_BASE64,
+    mimeType: 'image/jpeg',
+    sectionType: 'full_sheet',
+    associations: SAMPLE_ASSOCIATIONS,
+    _invokeModelOverride: async () =>
+      JSON.stringify({
+        detectedDocumentCount: 4,
+        summaryNote: '',
+        rows: [
+          {
+            name: 'جمعية القنطرة غرب',
+            s: [100, 50, 10],
+            e: [null, null, null],
+            p: [null, null, null],
+            t: [null, null, null],
+            conf: 0.94,
+            notes: 'ورقة 1',
+          },
+          {
+            name: 'جمعية القنطرة غرب',
+            s: [120, 50, 10], // Conflicts with 100!
+            e: [80, 40, 10],
+            p: [null, null, null],
+            t: [20, 10, 0],
+            conf: 0.93,
+            notes: 'ورقة 2',
+          },
+          {
+            name: 'جمعية غير مدرجة س',
+            s: [50, 0, 0],
+            e: [null, null, null],
+            p: [null, null, null],
+            t: [null, null, null],
+            conf: 0.9,
+            notes: 'غير مطابق 1',
+          },
+          {
+            name: 'جمعية غير مدرجة س',
+            s: [null, null, null],
+            e: [40, 0, 0],
+            p: [null, null, null],
+            t: [10, 0, 0],
+            conf: 0.9,
+            notes: 'غير مطابق 2',
+          },
+        ],
+      }),
+  });
+
+  // 2 conflicting rows + 2 unmatched rows = 4 separate rows (no silent merge!)
+  assert.equal(res.rows.length, 4);
+  assert.equal(res.rows[0].mergeConflictWarning, 'تعارض بيانات — راجع يدويًا');
+  assert.equal(res.rows[1].mergeConflictWarning, 'تعارض بيانات — راجع يدويًا');
+  assert.equal(res.rows[0].needsReview, true);
+  assert.equal(res.rows[1].needsReview, true);
+  assert.equal(res.rows[0].include, false);
+  assert.equal(res.rows[1].include, false);
+  assert.equal(res.rows[2].matchedAssociationId, null);
+  assert.equal(res.rows[3].matchedAssociationId, null);
+  assert.equal(res.rows[2].ureaClosing, null);
+  assert.equal(res.rows[3].ureaOpening, null);
+});
+
+
 

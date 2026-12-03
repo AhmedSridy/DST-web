@@ -12,6 +12,14 @@ import {
   parseOcrNumber,
   sanitizeExtractedText,
 } from '../utils/arabicNormalize.ts';
+import {
+  calibrateRowConfidence,
+  MERGE_CONFLICT_WARNING,
+  mergeMatchedOcrRows,
+  type OcrRowMergeCandidate,
+} from '../utils/ocrRowMerge.ts';
+
+export { calibrateRowConfidence, MERGE_CONFLICT_WARNING, mergeMatchedOcrRows };
 
 export const DEFAULT_OCR_MODEL = 'gemini-4-hydrogen';
 
@@ -648,37 +656,6 @@ export function buildShortageSummaryNote(
   return defaultNote;
 }
 
-export function calibrateRowConfidence(params: {
-  rawConfidence: unknown;
-  hasNullCell: boolean;
-  hasArithmeticMismatch: boolean;
-  hasStrongAssociationMatch: boolean;
-}): number {
-  const numeric =
-    params.rawConfidence !== null &&
-    params.rawConfidence !== undefined &&
-    params.rawConfidence !== ''
-      ? Number(params.rawConfidence)
-      : Number.NaN;
-
-  let confidence: number;
-  if (Number.isFinite(numeric)) {
-    confidence = Math.max(0, Math.min(1, numeric));
-  } else {
-    // Only use conservative fallback when a real issue exists (missing cell / mismatch / weak match)
-    confidence =
-      !params.hasNullCell && !params.hasArithmeticMismatch && params.hasStrongAssociationMatch
-        ? 0.85
-        : 0.65;
-  }
-
-  if (params.hasArithmeticMismatch) {
-    confidence = Math.min(confidence, 0.75);
-  }
-
-  return Number(confidence.toFixed(2));
-}
-
 export async function extractSheetNumbersOcr(params: {
   imageBase64: string;
   mimeType: string;
@@ -890,9 +867,8 @@ export async function extractSheetNumbersOcr(params: {
 
     const summaryNoteClean = sanitizeExtractedText(parsed.summaryNote || '');
 
-    // Track duplicate matched associations across rows
-    const matchCounts = new Map<string, number>();
-    const interim = rawRows.map((row, idx) => {
+    // Match every extracted row to its association first, then deterministically merge same-association rows
+    const candidates: OcrRowMergeCandidate[] = rawRows.map((row, idx) => {
       const extractedName = sanitizeExtractedText(row.name || row.associationName || `صف ${idx + 1}`);
       let match = matchAssociationName(extractedName, params.associations);
       if (!match.associationId && rawRows.length === 1 && summaryNoteClean) {
@@ -901,16 +877,6 @@ export async function extractSheetNumbersOcr(params: {
           match = noteMatch;
         }
       }
-      if (match.associationId) {
-        matchCounts.set(match.associationId, (matchCounts.get(match.associationId) || 0) + 1);
-      }
-      return { row, idx, extractedName, match };
-    });
-
-    const rows: SheetOcrExtractedRow[] = interim.map(({ row, idx, extractedName, match }) => {
-      const duplicateAssociationWarning = Boolean(
-        match.associationId && (matchCounts.get(match.associationId) || 0) > 1,
-      );
 
       let ureaOpening: number | null = null;
       let nitrateOpening: number | null = null;
@@ -945,63 +911,11 @@ export async function extractSheetNumbersOcr(params: {
         }
       }
 
-      // Cross-check extracted "المنصرف" (p) vs (s - e) when both exist
-      const disbursedMismatchWarnings: string[] = [];
-      const checkDisbursed = (
-        label: string,
-        sVal: number | null,
-        eVal: number | null,
-        pVal: number | null,
-      ) => {
-        if (sVal !== null && eVal !== null && pVal !== null) {
-          const expected = Number((sVal - eVal).toFixed(3));
-          if (Math.abs(expected - pVal) > 0.01) {
-            disbursedMismatchWarnings.push(
-              `${label}: المنصرف المقروء (${pVal}) يختلف عن (بداية − نهاية) = ${expected}`,
-            );
-          }
-        }
-      };
-
-      if (isFullSheet) {
-        checkDisbursed('يوريا', ureaOpening, ureaClosing, ureaExtractedDisbursed);
-        checkDisbursed('نترات', nitrateOpening, nitrateClosing, nitrateExtractedDisbursed);
-        checkDisbursed('سلفات', sulfateOpening, sulfateClosing, sulfateExtractedDisbursed);
-      }
-
-      // Check if relevant fields contain null
-      const relevantValues: Array<number | null> = isFullSheet
-        ? [
-            ureaOpening,
-            ureaClosing,
-            ureaSettlement,
-            nitrateOpening,
-            nitrateClosing,
-            nitrateSettlement,
-            sulfateOpening,
-            sulfateClosing,
-            sulfateSettlement,
-          ]
-        : safeSectionType === 'opening'
-          ? [ureaOpening, nitrateOpening, sulfateOpening]
-          : safeSectionType === 'closing'
-            ? [ureaClosing, nitrateClosing, sulfateClosing]
-            : [ureaSettlement, nitrateSettlement, sulfateSettlement];
-
-      const hasNullCell = relevantValues.some((v) => v === null);
-      const confidence = calibrateRowConfidence({
-        rawConfidence: row.conf ?? row.confidence,
-        hasNullCell,
-        hasArithmeticMismatch: disbursedMismatchWarnings.length > 0,
-        hasStrongAssociationMatch: Boolean(match.associationId && match.confidence >= 0.75),
-      });
-      const needsReview =
-        confidence < 0.8 ||
-        hasNullCell ||
-        !match.associationId ||
-        match.confidence < 0.75 ||
-        disbursedMismatchWarnings.length > 0 ||
-        duplicateAssociationWarning;
+      const rawConfidence = row.conf ?? row.confidence;
+      const numericConf =
+        rawConfidence !== null && rawConfidence !== undefined && rawConfidence !== ''
+          ? Number(rawConfidence)
+          : Number.NaN;
 
       return {
         rowIndex: idx + 1,
@@ -1020,17 +934,19 @@ export async function extractSheetNumbersOcr(params: {
         sulfateClosing,
         sulfateSettlement,
         sulfateExtractedDisbursed,
-        disbursedMismatchWarnings,
-        duplicateAssociationWarning,
-        confidence,
-        needsReview,
-        // Automatically uncheck any row needing review (<0.8 confidence, null, unmatched, duplicate, or mismatch)
-        include: !needsReview,
+        disbursedMismatchWarnings: [],
+        duplicateAssociationWarning: false,
+        confidence: Number.isFinite(numericConf) ? Math.max(0, Math.min(1, numericConf)) : 0,
+        rawConfidence,
+        needsReview: false,
+        include: false,
         notes: sanitizeExtractedText(row.notes || ''),
       };
     });
 
-    const summaryNote = buildShortageSummaryNote(summaryNoteClean, rows.length, expectedCount);
+    const rows = mergeMatchedOcrRows(candidates, safeSectionType);
+
+    const summaryNote = buildShortageSummaryNote(summaryNoteClean, rawRows.length, expectedCount);
 
     return {
       rows,
