@@ -165,17 +165,22 @@ export async function resilientApiFetch<T>(
         }
       }
 
-      // Retry transient gateway errors (502/503/504) once before surfacing an error
-      if (TRANSIENT_HTTP_STATUSES.has(res.status) && attempt < maxNetworkRetries) {
-        await sleep(800 * (attempt + 1));
-        continue;
-      }
-
       const json = (await res.json().catch(() => ({}))) as T & {
         error?: string;
         code?: string;
         rawResponseText?: string;
       };
+
+      // Retry proxy/gateway 502/503/504 errors once, but never double-retry a structured server DEADLINE_EXCEEDED
+      // response (the server already managed its retry/time budget and returned an actionable Arabic message).
+      if (
+        TRANSIENT_HTTP_STATUSES.has(res.status) &&
+        json.code !== 'DEADLINE_EXCEEDED' &&
+        attempt < maxNetworkRetries
+      ) {
+        await sleep(800 * (attempt + 1));
+        continue;
+      }
 
       if (!res.ok) {
         const message = formatHttpErrorAr(res.status, json.error);

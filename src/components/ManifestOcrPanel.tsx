@@ -16,7 +16,7 @@ import { IS_PREVIEW_MODE_ENABLED, useAuth } from '../context/AuthContext.tsx';
 import type { ManifestOcrExtractedData } from '../types/domain.ts';
 import { matchAssociationName } from '../utils/arabicNormalize.ts';
 import { tonsToBags } from '../utils/calculations.ts';
-import { resizeImageForUpload } from '../utils/imageResize.ts';
+import { LOW_QUALITY_IMAGE_WARNING, resizeImageForUpload } from '../utils/imageResize.ts';
 
 interface ManifestOcrPanelProps {
   onApproveFill: (data: ManifestOcrExtractedData, imageDataUrl: string) => void;
@@ -29,6 +29,7 @@ export const ManifestOcrPanel: React.FC<ManifestOcrPanelProps> = ({ onApproveFil
 
   const [processing, setProcessing] = useState(false);
   const [imageDataUrl, setImageDataUrl] = useState('');
+  const [qualityWarning, setQualityWarning] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [draft, setDraft] = useState<ManifestOcrExtractedData | null>(null);
@@ -56,6 +57,16 @@ export const ManifestOcrPanel: React.FC<ManifestOcrPanelProps> = ({ onApproveFil
     try {
       const resized = await resizeImageForUpload(file);
       setImageDataUrl(resized.dataUrl);
+      if (resized.isLowResolution) {
+        setQualityWarning(LOW_QUALITY_IMAGE_WARNING);
+        pushToast({
+          type: 'warning',
+          title: 'تنبيه جودة الصورة',
+          description: LOW_QUALITY_IMAGE_WARNING,
+        });
+      } else {
+        setQualityWarning(null);
+      }
 
       if (authMode !== 'firebase') {
         throw new Error(
@@ -248,6 +259,12 @@ export const ManifestOcrPanel: React.FC<ManifestOcrPanelProps> = ({ onApproveFil
                 <p className="text-xs text-slate-600 mt-0.5">
                   نسبة الثقة: <span className="font-mono-num font-bold">{Math.round(draft.confidence * 100)}%</span> · لن تُحفظ البيانات إلا بعد الاعتماد والتسجيل
                 </p>
+                {qualityWarning && (
+                  <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1 mt-1.5 inline-flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                    <span>{qualityWarning}</span>
+                  </p>
+                )}
               </div>
               <button
                 type="button"

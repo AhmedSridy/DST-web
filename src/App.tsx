@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   Bell,
@@ -31,49 +31,50 @@ import { DashboardView } from './components/DashboardView.tsx';
 import type { AnalyticsTabId } from './components/AnalyticsModal.tsx';
 import { OfflineStatusBar, PWAInstallButton } from './components/PwaControls.tsx';
 import { ToastContainer } from './components/ToastContainer.tsx';
+import { lazyWithRetry } from './utils/lazyWithRetry.ts';
 
-const DailyDisbursementSheet = lazy(() =>
+const DailyDisbursementSheet = lazyWithRetry(() =>
   import('./components/DailyDisbursementSheet.tsx').then((m) => ({
     default: m.DailyDisbursementSheet,
   })),
 );
-const FieldTasksView = lazy(() =>
+const FieldTasksView = lazyWithRetry(() =>
   import('./components/FieldTasksView.tsx').then((m) => ({
     default: m.FieldTasksView,
   })),
 );
-const BalancesView = lazy(() =>
+const BalancesView = lazyWithRetry(() =>
   import('./components/BalancesView.tsx').then((m) => ({ default: m.BalancesView })),
 );
-const StockAlertsView = lazy(() =>
+const StockAlertsView = lazyWithRetry(() =>
   import('./components/StockAlertsView.tsx').then((m) => ({ default: m.StockAlertsView })),
 );
-const AnalyticsModal = lazy(() =>
+const AnalyticsModal = lazyWithRetry(() =>
   import('./components/AnalyticsModal.tsx').then((m) => ({ default: m.AnalyticsModal })),
 );
-const AiImageAnalysisView = lazy(() =>
+const AiImageAnalysisView = lazyWithRetry(() =>
   import('./components/AiImageAnalysisView.tsx').then((m) => ({ default: m.AiImageAnalysisView })),
 );
-const TractorsView = lazy(() =>
+const TractorsView = lazyWithRetry(() =>
   import('./components/TractorsView.tsx').then((m) => ({ default: m.TractorsView })),
 );
-const AssociationsManagerView = lazy(() =>
+const AssociationsManagerView = lazyWithRetry(() =>
   import('./components/AssociationsManagerView.tsx').then((m) => ({
     default: m.AssociationsManagerView,
   })),
 );
-const ApprovalsAndCentralView = lazy(() =>
+const ApprovalsAndCentralView = lazyWithRetry(() =>
   import('./components/ApprovalsAndCentralView.tsx').then((m) => ({
     default: m.ApprovalsAndCentralView,
   })),
 );
-const ReportsCenterView = lazy(() =>
+const ReportsCenterView = lazyWithRetry(() =>
   import('./components/ReportsCenterView.tsx').then((m) => ({ default: m.ReportsCenterView })),
 );
-const AdminAndAuditView = lazy(() =>
+const AdminAndAuditView = lazyWithRetry(() =>
   import('./components/AdminAndAuditView.tsx').then((m) => ({ default: m.AdminAndAuditView })),
 );
-const ArabicUserGuideView = lazy(() =>
+const ArabicUserGuideView = lazyWithRetry(() =>
   import('./components/ArabicUserGuideView.tsx').then((m) => ({ default: m.ArabicUserGuideView })),
 );
 import type { GranularPermissions, UserRole } from './types/domain.ts';

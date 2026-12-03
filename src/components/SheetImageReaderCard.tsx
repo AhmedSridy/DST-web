@@ -23,7 +23,11 @@ import type {
   SheetSectionType,
 } from '../types/domain.ts';
 import { matchAssociationName } from '../utils/arabicNormalize.ts';
-import { resizeImageForUpload, rotateImageDataUrl } from '../utils/imageResize.ts';
+import {
+  LOW_QUALITY_IMAGE_WARNING,
+  resizeImageForUpload,
+  rotateImageDataUrl,
+} from '../utils/imageResize.ts';
 
 interface SheetImageReaderCardProps {
   governorateId: string;
@@ -37,6 +41,9 @@ interface QueuedPage {
   dataUrl: string;
   base64: string;
   mimeType: 'image/jpeg';
+  originalWidth?: number;
+  originalHeight?: number;
+  isLowResolution?: boolean;
 }
 
 const MODE_LABELS: Array<{ id: SheetSectionType; label: string }> = [
@@ -60,6 +67,7 @@ export const SheetImageReaderCard: React.FC<SheetImageReaderCardProps> = ({
   const [activePageIndex, setActivePageIndex] = useState(0);
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [qualityWarning, setQualityWarning] = useState<string | null>(null);
   const [rawResponseText, setRawResponseText] = useState<string>('');
   const [showRawDebug, setShowRawDebug] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -165,19 +173,36 @@ export const SheetImageReaderCard: React.FC<SheetImageReaderCardProps> = ({
     setIsProcessing(true);
     try {
       const converted: QueuedPage[] = [];
+      let anyLowRes = false;
       for (let i = 0; i < files.length; i++) {
         const resized = await resizeImageForUpload(files[i]);
+        if (resized.isLowResolution) {
+          anyLowRes = true;
+        }
         converted.push({
           id: `pg-${Date.now()}-${i}`,
           name: files[i].name || `صفحة ${i + 1}`,
           dataUrl: resized.dataUrl,
           base64: resized.base64,
           mimeType: resized.mimeType,
+          originalWidth: resized.originalWidth,
+          originalHeight: resized.originalHeight,
+          isLowResolution: resized.isLowResolution,
         });
       }
       const nextPages = [...pages, ...converted];
       setPages(nextPages);
       setActivePageIndex(nextPages.length - converted.length);
+      if (anyLowRes) {
+        setQualityWarning(LOW_QUALITY_IMAGE_WARNING);
+        pushToast({
+          type: 'warning',
+          title: 'تنبيه جودة الصورة',
+          description: LOW_QUALITY_IMAGE_WARNING,
+        });
+      } else if (!nextPages.some((p) => p.isLowResolution)) {
+        setQualityWarning(null);
+      }
       await analyzePages(nextPages, sectionType);
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'تعذرت معالجة الصور المحددة.';
@@ -447,6 +472,7 @@ export const SheetImageReaderCard: React.FC<SheetImageReaderCardProps> = ({
                 onClick={() => {
                   setPages([]);
                   setExtractedRows([]);
+                  setQualityWarning(null);
                 }}
                 className="rounded-lg border border-slate-300 dark:border-slate-600 px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800"
               >
@@ -509,6 +535,16 @@ export const SheetImageReaderCard: React.FC<SheetImageReaderCardProps> = ({
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      {qualityWarning && (
+        <div
+          role="status"
+          className="rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
+          <span>{qualityWarning}</span>
         </div>
       )}
 
@@ -729,6 +765,11 @@ export const SheetImageReaderCard: React.FC<SheetImageReaderCardProps> = ({
                                 ⚠ {w}
                               </div>
                             ))}
+                            {row.notes && (
+                              <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5 leading-snug">
+                                ملاحظة: {row.notes}
+                              </div>
+                            )}
                           </td>
                           <td className="border border-slate-200 dark:border-slate-700 px-2 py-2 min-w-[150px]">
                             <select

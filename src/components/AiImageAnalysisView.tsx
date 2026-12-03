@@ -5,7 +5,7 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { getTodayDateIso } from '../data/seedData.ts';
 import type { ImageAttachmentRecord, SheetSectionType } from '../types/domain.ts';
 import { formatNumberAr } from '../utils/calculations.ts';
-import { resizeImageForUpload } from '../utils/imageResize.ts';
+import { LOW_QUALITY_IMAGE_WARNING, resizeImageForUpload } from '../utils/imageResize.ts';
 import { getVisibleGovernorates } from '../utils/rbac.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 
@@ -40,6 +40,7 @@ export const AiImageAnalysisView: React.FC = () => {
   const [assocId, setAssocId] = useState(govAssocs[0]?.id || '');
   const [fertCode, setFertCode] = useState('urea');
   const [imageDataUrl, setImageDataUrl] = useState('');
+  const [qualityWarning, setQualityWarning] = useState<string | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [rawResponseText, setRawResponseText] = useState('');
   const [showRaw, setShowRaw] = useState(false);
@@ -137,6 +138,16 @@ export const AiImageAnalysisView: React.FC = () => {
     try {
       const resized = await resizeImageForUpload(file);
       setImageDataUrl(resized.dataUrl);
+      if (resized.isLowResolution) {
+        setQualityWarning(LOW_QUALITY_IMAGE_WARNING);
+        pushToast({
+          type: 'warning',
+          title: 'تنبيه جودة الصورة',
+          description: LOW_QUALITY_IMAGE_WARNING,
+        });
+      } else {
+        setQualityWarning(null);
+      }
 
       if (authMode !== 'firebase') {
         throw new Error(
@@ -333,6 +344,15 @@ export const AiImageAnalysisView: React.FC = () => {
               if (f) void handleImagePicked(f);
             }}
           />
+
+          {qualityWarning && (
+            <div
+              role="status"
+              className="rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
+            >
+              {qualityWarning}
+            </div>
+          )}
 
           <div className="flex flex-wrap gap-2.5 pt-2">
             <button

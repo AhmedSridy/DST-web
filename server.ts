@@ -59,6 +59,7 @@ function extractReportDateFromReportId(reportId: string): string | null {
 function ocrErrorHttpStatus(code: string): number {
   if (code === 'QUOTA_EXCEEDED') return 429;
   if (code === 'IMAGE_TOO_LARGE') return 413;
+  if (code === 'DEADLINE_EXCEEDED') return 504;
   if (code === 'NETWORK_ERROR' || code === 'MISSING_KEY') return 503;
   return 400;
 }
@@ -107,7 +108,11 @@ async function startServer() {
   const PORT = Number(process.env.PORT || 3000);
   const distDir = path.resolve(__dirname, 'dist');
   const hasDistBuild = fs.existsSync(path.join(distDir, 'index.html'));
-  const wantsProd = process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE);
+  const isExplicitDev = process.env.NODE_ENV === 'development';
+  const wantsProd =
+    !isExplicitDev &&
+    (process.env.NODE_ENV === 'production' ||
+      (Boolean(process.env.K_SERVICE) && !process.env.K_SERVICE?.startsWith('ais-dev-')));
   const isProd = wantsProd && hasDistBuild;
 
   if (wantsProd && !hasDistBuild) {

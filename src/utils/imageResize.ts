@@ -1,13 +1,46 @@
+export const MIN_OCR_SHORT_SIDE_PX = 800;
+export const LOW_QUALITY_IMAGE_WARNING =
+  'جودة الصورة منخفضة وقد يقل دقة القراءة. يفضل تصوير كل إيصال منفردًا وبإضاءة جيدة.';
+
+export interface ImageResolutionQuality {
+  isLowResolution: boolean;
+  shortSide: number;
+  warning: string | null;
+}
+
+export function checkImageResolutionQuality(
+  width: number,
+  height: number,
+  minShortSidePx = MIN_OCR_SHORT_SIDE_PX,
+): ImageResolutionQuality {
+  const safeW = Number.isFinite(width) && width > 0 ? Math.round(width) : 0;
+  const safeH = Number.isFinite(height) && height > 0 ? Math.round(height) : 0;
+  const shortSide = Math.min(safeW, safeH);
+  const isLowResolution = shortSide > 0 && shortSide < minShortSidePx;
+  return {
+    isLowResolution,
+    shortSide,
+    warning: isLowResolution ? LOW_QUALITY_IMAGE_WARNING : null,
+  };
+}
+
 export interface ResizedImageResult {
   base64: string;
   mimeType: 'image/jpeg';
   dataUrl: string;
   width: number;
   height: number;
+  originalWidth: number;
+  originalHeight: number;
+  isLowResolution: boolean;
+  qualityWarning: string | null;
 }
 
+export const DEFAULT_OCR_MAX_DIMENSION_PX = 1600;
+export const DEFAULT_OCR_JPEG_QUALITY = 0.86;
+
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
-const TARGET_MAX_BASE64_CHARS = 1_800_000; // ~1.35 MB binary JPEG -> fast & reliable over mobile/proxy
+const TARGET_MAX_BASE64_CHARS = 1_400_000; // ~1.05 MB binary JPEG -> fast vision ingestion & proxy-safe
 
 function isHeicFile(file: File): boolean {
   const mime = (file.type || '').toLowerCase();
@@ -72,8 +105,8 @@ function encodeCanvasWithinTarget(
  */
 export async function resizeImageForUpload(
   file: File,
-  maxDimension = 1600,
-  quality = 0.86,
+  maxDimension = DEFAULT_OCR_MAX_DIMENSION_PX,
+  quality = DEFAULT_OCR_JPEG_QUALITY,
 ): Promise<ResizedImageResult> {
   if (file.size > MAX_UPLOAD_BYTES) {
     throw new Error('حجم الصورة يتجاوز الحد الأقصى المسموح به (25 ميجابايت). يُرجى اختيار صورة أصغر.');
@@ -86,7 +119,7 @@ export async function resizeImageForUpload(
       const converted = await heic2any({
         blob: file,
         toType: 'image/jpeg',
-        quality: 0.86,
+        quality: DEFAULT_OCR_JPEG_QUALITY,
       });
       sourceBlob = Array.isArray(converted) ? converted[0] : converted;
     } catch {
@@ -106,8 +139,12 @@ export async function resizeImageForUpload(
       el.src = imageUrl;
     });
 
-    let targetWidth = img.naturalWidth || img.width;
-    let targetHeight = img.naturalHeight || img.height;
+    const originalWidth = img.naturalWidth || img.width;
+    const originalHeight = img.naturalHeight || img.height;
+    const resolutionQuality = checkImageResolutionQuality(originalWidth, originalHeight);
+
+    let targetWidth = originalWidth;
+    let targetHeight = originalHeight;
 
     if (targetWidth > maxDimension || targetHeight > maxDimension) {
       if (targetWidth >= targetHeight) {
@@ -127,6 +164,10 @@ export async function resizeImageForUpload(
       dataUrl: encoded.dataUrl,
       width: encoded.width,
       height: encoded.height,
+      originalWidth,
+      originalHeight,
+      isLowResolution: resolutionQuality.isLowResolution,
+      qualityWarning: resolutionQuality.warning,
     };
   } finally {
     URL.revokeObjectURL(imageUrl);
@@ -166,11 +207,16 @@ export async function rotateImageDataUrl(
   ctx.drawImage(img, -srcW / 2, -srcH / 2);
 
   const rotatedUrl = canvas.toDataURL('image/jpeg', quality);
+  const resolutionQuality = checkImageResolutionQuality(canvas.width, canvas.height);
   return {
     dataUrl: rotatedUrl,
     base64: rotatedUrl.split(',')[1] || '',
     mimeType: 'image/jpeg',
     width: canvas.width,
     height: canvas.height,
+    originalWidth: canvas.width,
+    originalHeight: canvas.height,
+    isLowResolution: resolutionQuality.isLowResolution,
+    qualityWarning: resolutionQuality.warning,
   };
 }

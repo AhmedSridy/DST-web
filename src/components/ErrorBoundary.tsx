@@ -1,6 +1,7 @@
 import React from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
 import { sanitizeUiErrorMessage } from '../lib/firebase.ts';
+import { isDynamicImportError } from '../utils/lazyWithRetry.ts';
 
 interface State {
   hasError: boolean;
@@ -17,6 +18,13 @@ export class ErrorBoundary extends React.Component<
   }
 
   static getDerivedStateFromError(error: Error): State {
+    if (isDynamicImportError(error)) {
+      return {
+        hasError: true,
+        message:
+          'تم تحديث ملفات المنظومة أو انقطع الاتصال مؤقتًا أثناء تحميل هذه الشاشة. اضغط «إعادة تحميل المنظومة» للمتابعة.',
+      };
+    }
     return {
       hasError: true,
       message: sanitizeUiErrorMessage(error, 'حدث خطأ غير متوقع في واجهة المنظومة.'),

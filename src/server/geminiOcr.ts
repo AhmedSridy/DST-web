@@ -39,15 +39,21 @@ export function resolveOcrModel(envModel?: string): string {
   return trimmed;
 }
 
+export const OCR_CALL_TIMEOUT_MS = 50_000;
+export const OCR_OVERALL_BUDGET_MS = 75_000;
+export const OCR_MIN_RETRY_REMAINING_MS = 20_000;
+export const OCR_PARTIAL_RETRY_MAX_ELAPSED_MS = 35_000;
+
 export function buildOcrThinkingConfig(
   model: string,
 ): { thinkingConfig: { thinkingLevel: ThinkingLevel } } | Record<string, never> {
   // thinkingLevel is supported on Gemini 3 and Gemini 4 series models.
-  // MEDIUM balances strong Arabic OCR/RTL reasoning with low latency so reverse proxies do not time out.
+  // LOW minimizes latency and avoids 504 DEADLINE_EXCEEDED on dense Arabic sheets/multi-receipts
+  // (note: ThinkingLevel.MINIMAL is unsupported on gemini-4-* models and returns 400).
   if (/^gemini-(3|4)/i.test(model)) {
     return {
       thinkingConfig: {
-        thinkingLevel: ThinkingLevel.MEDIUM,
+        thinkingLevel: ThinkingLevel.LOW,
       },
     };
   }
@@ -59,10 +65,10 @@ const ALLOWED_OCR_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']
 const MAX_OCR_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB max decoded size
 
 const SHEET_OCR_SYSTEM_INSTRUCTION =
-  'أنت مدقق محاسبي دقيق جدًا متخصص في قراءة الجداول والكشوف الورقية المصرية لصرف الأسمدة الزراعية (المطبوعة والمكتوبة بخط اليد). التزم دائمًا بترتيب الأعمدة العربي من اليمين إلى اليسار [يوريا، نترات، سلفات]، ولا تخمّن أي رقم غير واضح مطلقًا (أرجِع null للخلايا الفارغة أو غير المقروءة).';
+  'أنت مدقق محاسبي دقيق جدًا متخصص في قراءة الجداول والكشوف والإيصالات الورقية المصرية لصرف الأسمدة الزراعية (المطبوعة والمكتوبة بخط اليد). التزم دائمًا بترتيب الأعمدة العربي من اليمين إلى اليسار [يوريا، نترات، سلفات]. اقرأ كل رقم مكتوب بوضوح حتى لو كان بخط اليد أو مكتوبًا بشكل غير منتظم، ولا تترك الخانة فارغة إلا إذا كانت فعليًا غير مقروءة أو ممحوة أو خارج الإطار؛ وبالمقابل لا تخمّن رقمًا غير واضح أبدًا وأعد null في هذه الحالة. إذا احتوت الصورة على عدة إيصالات في إطار واحد، عالج كل إيصال على حدة واستخرج صفًا منفصلًا لكل إيصال، واذكر في notes سبب أي خانة تُركت فارغة.';
 
 const MANIFEST_OCR_SYSTEM_INSTRUCTION =
-  'أنت مدقق متخصص في قراءة بوالص شحن ونقل الأسمدة الزراعية المصرية (المطبوعة أو اليدوية). استخرج كل حقل بدقة حرفية ورقمية عالية دون أي تخمين أو افتراض؛ إن كان الحقل غير واضح أو غير موجود فأرجِع نصًا فارغًا أو null للأرقام.';
+  'أنت مدقق متخصص في قراءة بوالص شحن ونقل الأسمدة الزراعية المصرية (المطبوعة أو اليدوية). اقرأ كل رقم ونص مكتوب بوضوح حتى لو كان بخط اليد أو بشكل غير منتظم، ولا تترك الحقل فارغًا إلا إذا كان فعليًا غير مقروء أو ممحوًا أو خارج الإطار؛ وبالمقابل لا تخمّن أي قيمة غير واضحة أبدًا (أعد نصًا فارغًا أو null للأرقام)، واذكر في warnings سبب كل حقل تُرك فارغًا.';
 
 export class OcrExtractionError extends Error {
   rawResponseText?: string;
@@ -136,34 +142,50 @@ export function isAuthOrKeyError(error: unknown): boolean {
   );
 }
 
-export function isTransientServerError(error: unknown): boolean {
+export function isDeadlineOrTimeoutError(error: unknown): boolean {
   const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
   return (
-    msg.includes('500') ||
-    msg.includes('502') ||
-    msg.includes('503') ||
     msg.includes('504') ||
-    msg.includes('unavailable') ||
-    msg.includes('fetch failed') ||
+    msg.includes('deadline_exceeded') ||
+    msg.includes('deadline expired') ||
     msg.includes('etimedout') ||
-    msg.includes('econnreset') ||
-    msg.includes('socket') ||
     msg.includes('timed out') ||
     msg.includes('timeout') ||
     msg.includes('aborted')
   );
 }
 
-function createAiClient(apiKey: string): GoogleGenAI {
+export function isTransientServerError(error: unknown): boolean {
+  if (isDeadlineOrTimeoutError(error)) {
+    return true;
+  }
+  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return (
+    msg.includes('500') ||
+    msg.includes('502') ||
+    msg.includes('503') ||
+    msg.includes('unavailable') ||
+    msg.includes('fetch failed') ||
+    msg.includes('econnreset') ||
+    msg.includes('socket')
+  );
+}
+
+function createAiClient(apiKey: string, timeoutMs = OCR_CALL_TIMEOUT_MS): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 75_000,
+      timeout: Math.max(10_000, Math.min(OCR_CALL_TIMEOUT_MS, timeoutMs)),
       headers: {
         'User-Agent': 'aistudio-build',
       },
     },
   });
+}
+
+export interface FailoverExecuteOptions {
+  overallBudgetMs?: number;
+  minRetryRemainingMs?: number;
 }
 
 export class GeminiKeyFailoverManager {
@@ -194,10 +216,15 @@ export class GeminiKeyFailoverManager {
    * Executes a Gemini API call with automatic, transparent failover across all configured keys.
    * - On quota exhaustion (429 / RESOURCE_EXHAUSTED) or invalid key: immediately marks that key
    *   in temporary cooldown and switches to the next healthy key with zero user-facing interruption.
-   * - On transient 5xx/network errors: retries briefly before failing over to another key.
+   * - On 504 / DEADLINE_EXCEEDED / timeout errors: allows at most ONE retry across the entire call
+   *   and ONLY if enough time budget remains, preventing multi-minute retry storms.
+   * - On other transient 5xx/network errors: retries briefly within the overall time budget.
    * - On non-key errors (e.g. 404 model not found, 400 invalid image): throws immediately.
    */
-  async execute<T>(fn: (apiKey: string, keyPosition: number, totalKeys: number) => Promise<T>): Promise<T> {
+  async execute<T>(
+    fn: (apiKey: string, keyPosition: number, totalKeys: number) => Promise<T>,
+    options?: FailoverExecuteOptions,
+  ): Promise<T> {
     const keys = this.getKeys();
     if (keys.length === 0) {
       throw new OcrExtractionError(
@@ -206,7 +233,13 @@ export class GeminiKeyFailoverManager {
       );
     }
 
-    const currentNow = this.now();
+    const overallBudgetMs = options?.overallBudgetMs ?? OCR_OVERALL_BUDGET_MS;
+    const minRetryRemainingMs = options?.minRetryRemainingMs ?? OCR_MIN_RETRY_REMAINING_MS;
+    const startedAt = this.now();
+    const hasRemainingBudgetForRetry = () =>
+      overallBudgetMs - (this.now() - startedAt) >= minRetryRemainingMs;
+
+    const currentNow = startedAt;
     const total = keys.length;
     const startIdx = this.activeKeyIndex % total;
 
@@ -233,6 +266,7 @@ export class GeminiKeyFailoverManager {
 
     let lastError: unknown;
     let quotaFailures = 0;
+    let deadlineRetryCount = 0;
 
     for (let pos = 0; pos < orderedIndices.length; pos++) {
       const keyIdx = orderedIndices[pos];
@@ -259,7 +293,7 @@ export class GeminiKeyFailoverManager {
               );
               break; // Immediately fail over to next key without waiting
             }
-            if (total === 1 && attempt < maxAttemptsForThisKey) {
+            if (total === 1 && attempt < maxAttemptsForThisKey && hasRemainingBudgetForRetry()) {
               const delayMs = 600 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 200);
               await this.sleep(delayMs);
               continue;
@@ -279,7 +313,28 @@ export class GeminiKeyFailoverManager {
             throw error;
           }
 
+          if (isDeadlineOrTimeoutError(error)) {
+            // Allow at most 1 retry on deadline/timeout ONLY if sufficient overall time budget remains
+            if (deadlineRetryCount >= 1 || !hasRemainingBudgetForRetry()) {
+              throw error;
+            }
+            deadlineRetryCount++;
+            const hasAnotherKey = pos + 1 < orderedIndices.length;
+            if (hasAnotherKey) {
+              const nextKeyNum = orderedIndices[pos + 1] + 1;
+              console.warn(
+                `[DST OCR] API key #${keyIdx + 1}/${total} timed out (504/deadline); retrying once with key #${nextKeyNum}/${total}.`,
+              );
+              break;
+            }
+            await this.sleep(400);
+            continue;
+          }
+
           if (isTransientServerError(error)) {
+            if (!hasRemainingBudgetForRetry()) {
+              throw error;
+            }
             if (attempt < maxAttemptsForThisKey) {
               const delayMs = 500 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 200);
               await this.sleep(delayMs);
@@ -316,15 +371,20 @@ const defaultKeyFailoverManager = new GeminiKeyFailoverManager();
 
 async function runWithGeminiFailover<T>(
   operation: (ai: GoogleGenAI) => Promise<T>,
+  options?: FailoverExecuteOptions & { callTimeoutMs?: number },
 ): Promise<T> {
-  return defaultKeyFailoverManager.execute((apiKey) => operation(createAiClient(apiKey)));
+  return defaultKeyFailoverManager.execute(
+    (apiKey) => operation(createAiClient(apiKey, options?.callTimeoutMs ?? OCR_CALL_TIMEOUT_MS)),
+    options,
+  );
 }
 
-function toArabicOcrError(error: unknown, rawText?: string): OcrExtractionError {
+export function toArabicOcrError(error: unknown, rawText?: string): OcrExtractionError {
   if (error instanceof OcrExtractionError) {
     return error;
   }
   const raw = error instanceof Error ? error.message : String(error);
+  const lower = raw.toLowerCase();
   if (raw.includes('GEMINI_API_KEY')) {
     return new OcrExtractionError(raw, 'MISSING_KEY', rawText);
   }
@@ -338,8 +398,8 @@ function toArabicOcrError(error: unknown, rawText?: string): OcrExtractionError 
   if (
     raw.includes('NOT_FOUND') ||
     raw.includes('404') ||
-    raw.toLowerCase().includes('model not found') ||
-    raw.toLowerCase().includes('is not found')
+    lower.includes('model not found') ||
+    lower.includes('is not found')
   ) {
     return new OcrExtractionError(
       `نموذج القراءة الذكية المحدد (${OCR_MODEL}) غير متاح أو غير موجود. يُرجى مراجعة متغير البيئة GEMINI_OCR_MODEL.`,
@@ -355,15 +415,27 @@ function toArabicOcrError(error: unknown, rawText?: string): OcrExtractionError 
     );
   }
   if (
+    raw.includes('504') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('deadline expired')
+  ) {
+    console.warn('[DST OCR] Gemini API deadline exceeded (504).');
+    return new OcrExtractionError(
+      'انتهت مهلة معالجة الصورة لدى خدمة الذكاء الاصطناعي (504). يُرجى المحاولة مجددًا أو تصوير كل إيصال منفردًا لتسريع القراءة.',
+      'DEADLINE_EXCEEDED',
+      rawText,
+    );
+  }
+  if (
     raw.includes('ECONNREFUSED') ||
     raw.includes('ENOTFOUND') ||
     raw.includes('ETIMEDOUT') ||
     raw.includes('ECONNRESET') ||
-    raw.toLowerCase().includes('fetch failed') ||
-    raw.toLowerCase().includes('timed out') ||
-    raw.toLowerCase().includes('timeout') ||
-    raw.toLowerCase().includes('aborted') ||
-    raw.toLowerCase().includes('network')
+    lower.includes('fetch failed') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('aborted') ||
+    lower.includes('network')
   ) {
     return new OcrExtractionError(
       'فشل الاتصال بخدمة القراءة الذكية عبر الشبكة أو انتهت مهلة الاستجابة. يُرجى إعادة المحاولة.',
@@ -373,9 +445,9 @@ function toArabicOcrError(error: unknown, rawText?: string): OcrExtractionError 
   }
   if (
     raw.includes('INVALID_ARGUMENT') ||
-    raw.toLowerCase().includes('unsupported') ||
-    raw.toLowerCase().includes('mime') ||
-    raw.toLowerCase().includes('image')
+    lower.includes('unsupported') ||
+    lower.includes('mime') ||
+    lower.includes('image')
   ) {
     return new OcrExtractionError(
       'صيغة الصورة غير مدعومة أو حجمها/أبعادها غير صالحة. يُرجى رفع صورة JPEG أو PNG واضحة.',
@@ -470,12 +542,153 @@ function extractTriplet(arr: unknown): [number | null, number | null, number | n
   ];
 }
 
+interface ParsedSheetOcrPayload {
+  detectedDocumentCount?: unknown;
+  summaryNote?: unknown;
+  rows?: Array<Record<string, unknown>>;
+}
+
+const ARABIC_COUNT_WORDS: Array<[RegExp, number]> = [
+  [/(?:^|[\s،,.(:-])(?:إيصالين|ايصالين|كشفين|جمعيتين|بطاقتين|ورقتين|صفين|نموذجين)(?=$|[\s،,.)؛:-])/i, 2],
+  [/(?:^|[\s،,.(:-])(?:ثلاثة|ثلاث)\s+(?:إيصالات|ايصالات|كشوف|كشوفات|جمعيات|بطاقات|أوراق|اوراق|صفوف)(?=$|[\s،,.)؛:-])/i, 3],
+  [/(?:^|[\s،,.(:-])(?:أربعة|اربعة|أربع|اربع)\s+(?:إيصالات|ايصالات|كشوف|كشوفات|جمعيات|بطاقات|أوراق|اوراق|صفوف)(?=$|[\s،,.)؛:-])/i, 4],
+  [/(?:^|[\s،,.(:-])(?:خمسة|خمس)\s+(?:إيصالات|ايصالات|كشوف|كشوفات|جمعيات|بطاقات|أوراق|اوراق|صفوف)(?=$|[\s،,.)؛:-])/i, 5],
+  [/(?:^|[\s،,.(:-])(?:ستة|ست)\s+(?:إيصالات|ايصالات|كشوف|كشوفات|جمعيات|بطاقات|أوراق|اوراق|صفوف)(?=$|[\s،,.)؛:-])/i, 6],
+];
+
+function toAsciiDigits(text: string): string {
+  return text
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+}
+
+export function inferExpectedReceiptCount(parsed: ParsedSheetOcrPayload): number | null {
+  let maxDetected: number | null = null;
+
+  const rawDocCount = parseOcrNumber(parsed.detectedDocumentCount);
+  if (rawDocCount !== null && Number.isInteger(rawDocCount) && rawDocCount >= 1 && rawDocCount <= 50) {
+    maxDetected = rawDocCount;
+  }
+
+  const noteText =
+    typeof parsed.summaryNote === 'string' ? toAsciiDigits(parsed.summaryNote) : '';
+  if (noteText) {
+    const numericPatterns = [
+      /(?:^|\s)(\d{1,2})\s*(?:إيصال(?:ات)?|ايصال(?:ات)?|كشف|كشوف(?:ات)?|جمعي(?:ة|ات)|بطاق(?:ة|ات)|ورق(?:ة|ات)|receipts?|sheets?)/gi,
+      /(?:عدد(?:ها|هم)?|يوجد|تظهر|تحتوي\s+على)\s*(?:نحو\s*|حوالي\s*)?(\d{1,2})\s*(?:إيصال(?:ات)?|ايصال(?:ات)?|كشف|كشوف(?:ات)?|جمعي(?:ة|ات)|بطاق(?:ة|ات)|صف(?:وف)?|receipts?|sheets?)/gi,
+    ];
+    for (const pattern of numericPatterns) {
+      let m: RegExpExecArray | null;
+      while ((m = pattern.exec(noteText)) !== null) {
+        const n = Number(m[1]);
+        if (Number.isInteger(n) && n >= 1 && n <= 50) {
+          maxDetected = maxDetected === null ? n : Math.max(maxDetected, n);
+        }
+      }
+    }
+    for (const [wordRe, count] of ARABIC_COUNT_WORDS) {
+      if (wordRe.test(noteText)) {
+        maxDetected = maxDetected === null ? count : Math.max(maxDetected, count);
+      }
+    }
+  }
+
+  return maxDetected;
+}
+
+export function shouldRetryPartialExtraction(
+  extractedRowCount: number,
+  expectedCount: number | null,
+): boolean {
+  if (expectedCount === null || expectedCount < 1) return false;
+  if (extractedRowCount === 0) return true;
+  return expectedCount > 1 && extractedRowCount < expectedCount;
+}
+
+export function canRunPartialExtractionRetry(
+  elapsedMs: number,
+  maxElapsedMs = OCR_PARTIAL_RETRY_MAX_ELAPSED_MS,
+): boolean {
+  return Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs < maxElapsedMs;
+}
+
+export function buildPartialRetryPrompt(
+  basePrompt: string,
+  expectedCount: number,
+  extractedCount: number,
+): string {
+  return [
+    basePrompt,
+    ``,
+    `⚠️ تنبيه إعادة القراءة (المحاولة الثانية الإلزامية):`,
+    `تأكد من استخراج جميع الإيصالات الظاهرة في الصورة، عددها هنا يبدو ${expectedCount}.`,
+    `في المحاولة السابقة تم استخراج ${extractedCount} صف فقط وهو أقل من الظاهر في الصورة.`,
+    `امسح كامل الإطار من اليمين إلى اليسار ومن الأعلى إلى الأسفل، وأرجِع صفًا منفصلًا داخل مصفوفة rows لكل إيصال أو جمعية ظاهرة (حتى لو كانت مكتوبة بخط اليد أو مائلة قليلًا)، ولا تدمج عدة إيصالات في صف واحد.`,
+    `اقرأ كل رقم مكتوب بوضوح ولا تترك أي خانة فارغة إلا إذا كانت غير مقروءة فعلًا، واذكر السبب المحدد في notes.`,
+  ].join('\n');
+}
+
+export function buildShortageSummaryNote(
+  baseSummaryNote: string,
+  extractedCount: number,
+  expectedCount: number | null,
+): string {
+  const cleanBase = sanitizeExtractedText(baseSummaryNote).trim();
+  const defaultNote =
+    cleanBase || 'تمت القراءة بنجاح. يُرجى مراجعة الصفوف المعلّمة بـ «⚠ راجع» قبل الإدراج.';
+
+  if (expectedCount !== null && expectedCount > extractedCount) {
+    const shortageNotice = `تم استخراج ${extractedCount} من أصل ما يبدو أنه ${expectedCount} إيصال/جمعية — يُنصح بمراجعة الصورة يدويًا أو تصويرها منفردة.`;
+    if (defaultNote.includes(shortageNotice)) {
+      return defaultNote;
+    }
+    return cleanBase ? `${cleanBase} — ${shortageNotice}` : shortageNotice;
+  }
+
+  return defaultNote;
+}
+
+export function calibrateRowConfidence(params: {
+  rawConfidence: unknown;
+  hasNullCell: boolean;
+  hasArithmeticMismatch: boolean;
+  hasStrongAssociationMatch: boolean;
+}): number {
+  const numeric =
+    params.rawConfidence !== null &&
+    params.rawConfidence !== undefined &&
+    params.rawConfidence !== ''
+      ? Number(params.rawConfidence)
+      : Number.NaN;
+
+  let confidence: number;
+  if (Number.isFinite(numeric)) {
+    confidence = Math.max(0, Math.min(1, numeric));
+  } else {
+    // Only use conservative fallback when a real issue exists (missing cell / mismatch / weak match)
+    confidence =
+      !params.hasNullCell && !params.hasArithmeticMismatch && params.hasStrongAssociationMatch
+        ? 0.85
+        : 0.65;
+  }
+
+  if (params.hasArithmeticMismatch) {
+    confidence = Math.min(confidence, 0.75);
+  }
+
+  return Number(confidence.toFixed(2));
+}
+
 export async function extractSheetNumbersOcr(params: {
   imageBase64: string;
   mimeType: string;
   sectionType: SheetSectionType;
   associations: AgriculturalAssociation[];
+  _invokeModelOverride?: (promptText: string) => Promise<string>;
+  _now?: () => number;
 }): Promise<{ rows: SheetOcrExtractedRow[]; summaryNote: string; rawResponseText: string }> {
+  const now = params._now ?? (() => Date.now());
+  const requestStartedAt = now();
   const { base64, effectiveMime } = validateOcrImageInput(params.imageBase64, params.mimeType);
 
   const assocNamesSample = params.associations
@@ -499,105 +712,174 @@ export async function extractSheetNumbersOcr(params: {
   const isFullSheet = safeSectionType === 'full_sheet';
 
   const prompt = [
-    `أنت مدقق بيانات محاسبية متخصص في قراءة كشوف صرف الأسمدة الزراعية المصرية (المطبوعة أو المكتوبة بخط اليد).`,
+    `أنت مدقق بيانات محاسبية متخصص في قراءة كشوف وإيصالات صرف الأسمدة الزراعية المصرية (المطبوعة أو المكتوبة بخط اليد).`,
     `نوع الكشف المطلوب قراءته: ${sectionHintMap[safeSectionType]}.`,
     `أسماء الجمعيات المرجعية للمحافظة: ${assocNamesSample}.`,
     ``,
     `قواعد استخراج صارمة جدًا:`,
-    `1. الجدول عربي من اليمين إلى اليسار (RTL). داخل كل مجموعة أعمدة، الترتيب من اليمين إلى اليسار هو: [يوريا (index 0), نترات (index 1), سلفات (index 2)].`,
+    `1. تعدد الإيصالات في نفس الإطار: إذا احتوت الصورة على أكثر من إيصال أو كشف أو بطاقة صرف في نفس الإطار (مثل إيصالين أو ثلاثة إيصالات مصورة معًا)، عالج كل إيصال على حدة واستخرج صفًا منفصلًا داخل rows لكل إيصال/جمعية (من اليمين إلى اليسار ثم من الأعلى إلى الأسفل)، ولا تدمج عدة إيصالات في صف واحد مركّب أبدًا. سجّل في detectedDocumentCount العدد الفعلي للإيصالات أو صفوف الجمعيات الظاهرة بوضوح في الصورة.`,
+    `2. الجدول عربي من اليمين إلى اليسار (RTL). داخل كل مجموعة أعمدة، الترتيب من اليمين إلى اليسار هو: [يوريا (index 0), نترات (index 1), سلفات (index 2)].`,
     isFullSheet
-      ? `2. في الكشف الكامل، أرجِع لكل صف: name (اسم الجمعية)، s (مصفوفة 3 أرقام للبداية [يوريا، نترات، سلفات])، e (مصفوفة 3 أرقام للنهاية)، p (مصفوفة 3 أرقام لعمود المنصرف إن كان مطبوعًا/مكتوبًا في الجدول، وإلا [null,null,null])، t (مصفوفة 3 أرقام للتسوية)، conf (الثقة من 0 إلى 1).`
-      : `2. في القسم الفردي (${sectionHintMap[params.sectionType]})، أرجِع لكل صف: name (اسم الجمعية)، v (مصفوفة 3 أرقام [يوريا، نترات، سلفات])، conf (الثقة من 0 إلى 1).`,
-    `3. حوّل أي أرقام عربية هندية (٠-٩) أو فارسية (۰-۹) إلى أرقام إنجليزية قياسية.`,
-    `4. ممنوع تمامًا تخمين أي رقم غير واضح أو مطموس أو خلية فارغة: أرجِع null لأي خانة غير واضحة أو فارغة، ولا تجعلها صفرًا أبدًا إلا إذا كان الصفر مكتوبًا بوضوح.`,
-    `5. تجاهل السطور الفارغة أو صفوف الإجماليات النهائية إذا لم تمثل جمعية، وتجاهل أي قيم غير رقمية أو سالبة.`,
+      ? `3. في الكشف الكامل، أرجِع لكل صف: name (اسم الجمعية)، s (مصفوفة 3 أرقام للبداية [يوريا، نترات، سلفات])، e (مصفوفة 3 أرقام للنهاية)، p (مصفوفة 3 أرقام لعمود المنصرف إن كان مطبوعًا/مكتوبًا في الجدول، وإلا [null,null,null])، t (مصفوفة 3 أرقام للتسوية)، conf (الثقة من 0 إلى 1)، notes (ملاحظة محددة عن الصف).`
+      : `3. في القسم الفردي (${sectionHintMap[safeSectionType]})، أرجِع لكل صف: name (اسم الجمعية)، v (مصفوفة 3 أرقام [يوريا، نترات، سلفات])، conf (الثقة من 0 إلى 1)، notes (ملاحظة محددة عن الصف).`,
+    `4. حوّل أي أرقام عربية هندية (٠-٩) أو فارسية (۰-۹) إلى أرقام إنجليزية قياسية.`,
+    `5. اقرأ كل رقم مكتوب بوضوح حتى لو كان بخط اليد أو مكتوبًا بشكل غير منتظم، ولا تترك الخانة فارغة إلا إذا كانت فعليًا غير مقروءة، ممحوة، أو خارج الإطار. وبالمقابل: لا تخمّن رقمًا غير واضح أبدًا؛ في هذه الحالة أعد null ولا تجعله صفرًا إلا إذا كان الصفر مكتوبًا بوضوح.`,
+    `6. إلزامي — حقل notes لكل صف: لأي خانة تُركت فارغة أو أُعيدت بقيمة null، يجب كتابة ملاحظة توضيحية محددة تذكر اسم الخانة وسبب عدم وضوحها بدقة (مثال: "رقم التسوية لليوريا غير واضح بسبب انعكاس الضوء" أو "خانة سلفات فارغة في الورقة الأصلية" أو "خانة بداية النترات خارج الإطار")، ويُمنع كتابة ملاحظات عامة أو غامضة مثل "يحتاج مراجعة"؛ وإذا كانت كل الأرقام واضحة ومقروءة فاترك notes نصًا فارغًا "".`,
+    `7. معايرة الثقة (conf): أعطِ ثقة عالية (0.88 إلى 0.98) لكل صف أرقامه مقروءة بوضوح ومتسقة حسابيًا حتى لو كانت بخط اليد؛ ولا تخفّض conf عن 0.8 إلا لسبب حقيقي (رقم غامض، تعارض حسابي، أو حقل مفقود فعليًا).`,
+    `8. تجاهل السطور الفارغة أو صفوف الإجماليات النهائية إذا لم تمثل جمعية، وتجاهل أي قيم غير رقمية أو سالبة.`,
   ].join('\n');
 
-  let rawResponseText = '';
+  const notesFieldDescription =
+    'إلزامي عند وجود أي قيمة null: اكتب ملاحظة توضيحية محددة تذكر اسم الخانة وسبب عدم وضوحها بدقة (مثل انعكاس الضوء، طمس، خارج الإطار، أو فارغة في الورقة) بدلاً من الملاحظات العامة. اتركه "" فقط إذا كانت كل الأرقام مقروءة بوضوح.';
+  const detectedDocCountDescription =
+    'العدد الفعلي للإيصالات أو صفوف الجمعيات الظاهرة بوضوح في الصورة (من 1 إلى 50).';
 
-  try {
-    const response: GenerateContentResponse = await runWithGeminiFailover((ai) =>
-      ai.models.generateContent({
-        model: OCR_MODEL,
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: effectiveMime,
-                data: base64,
+  const responseSchema = isFullSheet
+    ? {
+        type: Type.OBJECT,
+        properties: {
+          detectedDocumentCount: {
+            type: Type.INTEGER,
+            nullable: true,
+            description: detectedDocCountDescription,
+          },
+          summaryNote: { type: Type.STRING },
+          rows: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                name: { type: Type.STRING },
+                s: { type: Type.ARRAY, items: { type: Type.NUMBER, nullable: true } },
+                e: { type: Type.ARRAY, items: { type: Type.NUMBER, nullable: true } },
+                p: { type: Type.ARRAY, items: { type: Type.NUMBER, nullable: true } },
+                t: { type: Type.ARRAY, items: { type: Type.NUMBER, nullable: true } },
+                conf: { type: Type.NUMBER },
+                notes: { type: Type.STRING, description: notesFieldDescription },
               },
+              required: ['name', 's', 'e', 't', 'conf', 'notes'],
             },
-            { text: prompt },
-          ],
+          },
         },
-        config: {
-          systemInstruction: SHEET_OCR_SYSTEM_INSTRUCTION,
-          ...buildOcrThinkingConfig(OCR_MODEL),
-          responseMimeType: 'application/json',
-          responseSchema: isFullSheet
-            ? {
-                type: Type.OBJECT,
-                properties: {
-                  summaryNote: { type: Type.STRING },
-                  rows: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        name: { type: Type.STRING },
-                        s: { type: Type.ARRAY, items: { type: Type.NUMBER, nullable: true } },
-                        e: { type: Type.ARRAY, items: { type: Type.NUMBER, nullable: true } },
-                        p: { type: Type.ARRAY, items: { type: Type.NUMBER, nullable: true } },
-                        t: { type: Type.ARRAY, items: { type: Type.NUMBER, nullable: true } },
-                        conf: { type: Type.NUMBER },
-                        notes: { type: Type.STRING },
-                      },
-                      required: ['name', 's', 'e', 't', 'conf'],
-                    },
-                  },
-                },
-                required: ['rows'],
-              }
-            : {
-                type: Type.OBJECT,
-                properties: {
-                  summaryNote: { type: Type.STRING },
-                  rows: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        name: { type: Type.STRING },
-                        v: { type: Type.ARRAY, items: { type: Type.NUMBER, nullable: true } },
-                        conf: { type: Type.NUMBER },
-                        notes: { type: Type.STRING },
-                      },
-                      required: ['name', 'v', 'conf'],
-                    },
-                  },
-                },
-                required: ['rows'],
+        required: ['rows'],
+      }
+    : {
+        type: Type.OBJECT,
+        properties: {
+          detectedDocumentCount: {
+            type: Type.INTEGER,
+            nullable: true,
+            description: detectedDocCountDescription,
+          },
+          summaryNote: { type: Type.STRING },
+          rows: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                name: { type: Type.STRING },
+                v: { type: Type.ARRAY, items: { type: Type.NUMBER, nullable: true } },
+                conf: { type: Type.NUMBER },
+                notes: { type: Type.STRING, description: notesFieldDescription },
               },
+              required: ['name', 'v', 'conf', 'notes'],
+            },
+          },
         },
-      }),
-    );
-
-    rawResponseText = (response.text || '').trim();
-    let parsed: { summaryNote?: string; rows?: Array<Record<string, unknown>> };
-    try {
-      parsed = JSON.parse(rawResponseText || '{}') as {
-        summaryNote?: string;
-        rows?: Array<Record<string, unknown>>;
+        required: ['rows'],
       };
+
+  const invokeSheetOcrModel = async (
+    promptText: string,
+    remainingBudgetMs?: number,
+  ): Promise<string> => {
+    if (params._invokeModelOverride) {
+      return (await params._invokeModelOverride(promptText)).trim();
+    }
+    const effectiveBudget = remainingBudgetMs ?? OCR_OVERALL_BUDGET_MS;
+    const response: GenerateContentResponse = await runWithGeminiFailover(
+      (ai) =>
+        ai.models.generateContent({
+          model: OCR_MODEL,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: effectiveMime,
+                  data: base64,
+                },
+              },
+              { text: promptText },
+            ],
+          },
+          config: {
+            systemInstruction: SHEET_OCR_SYSTEM_INSTRUCTION,
+            ...buildOcrThinkingConfig(OCR_MODEL),
+            responseMimeType: 'application/json',
+            responseSchema,
+          },
+        }),
+      {
+        overallBudgetMs: effectiveBudget,
+        callTimeoutMs: Math.min(OCR_CALL_TIMEOUT_MS, effectiveBudget),
+      },
+    );
+    return (response.text || '').trim();
+  };
+
+  const parseSheetJson = (rawText: string): ParsedSheetOcrPayload => {
+    try {
+      return JSON.parse(rawText || '{}') as ParsedSheetOcrPayload;
     } catch {
       throw new OcrExtractionError(
         'تعذر تحليل استجابة الذكاء الاصطناعي بصيغة JSON منظمة. يمكنك فتح «عرض الرد الخام» لفحص النص.',
         'UNPARSEABLE_JSON',
-        rawResponseText,
+        rawText,
       );
     }
+  };
 
-    const rawRows = Array.isArray(parsed.rows) ? parsed.rows : [];
+  let rawResponseText = '';
+
+  try {
+    rawResponseText = await invokeSheetOcrModel(prompt);
+    let parsed = parseSheetJson(rawResponseText);
+    let rawRows = Array.isArray(parsed.rows) ? parsed.rows : [];
+    let expectedCount = inferExpectedReceiptCount(parsed);
+
+    // Single automatic retry when fewer rows were extracted than visibly detected receipts/associations,
+    // ONLY if Pass 1 finished within the time budget so we never risk a 504 that loses Pass 1 rows.
+    const elapsedAfterPass1 = now() - requestStartedAt;
+    if (shouldRetryPartialExtraction(rawRows.length, expectedCount) && expectedCount !== null) {
+      if (canRunPartialExtractionRetry(elapsedAfterPass1)) {
+        const remainingBudgetMs = Math.max(
+          OCR_MIN_RETRY_REMAINING_MS,
+          OCR_OVERALL_BUDGET_MS - elapsedAfterPass1,
+        );
+        const retryPrompt = buildPartialRetryPrompt(prompt, expectedCount, rawRows.length);
+        try {
+          const retryRaw = await invokeSheetOcrModel(retryPrompt, remainingBudgetMs);
+          const retryParsed = parseSheetJson(retryRaw);
+          const retryRows = Array.isArray(retryParsed.rows) ? retryParsed.rows : [];
+          const retryExpected = inferExpectedReceiptCount(retryParsed);
+          if (retryExpected !== null) {
+            expectedCount = Math.max(expectedCount, retryExpected);
+          }
+          if (retryRows.length > rawRows.length) {
+            parsed = retryParsed;
+            rawRows = retryRows;
+            rawResponseText = retryRaw;
+          }
+        } catch (retryErr) {
+          console.warn('[DST OCR] Partial-extraction retry failed; keeping first-pass rows:', retryErr);
+        }
+      } else {
+        console.warn(
+          `[DST OCR] Skipping partial-extraction retry after slow pass 1 (${elapsedAfterPass1}ms) to stay within timeout budget.`,
+        );
+      }
+    }
+
     if (rawRows.length === 0) {
       throw new OcrExtractionError(
         'لم يتم العثور على أي صفوف جمعيات أو أرقام مقروءة في الصورة. تحقق من وضوح الصورة أو قم بتدويرها.',
@@ -626,7 +908,6 @@ export async function extractSheetNumbersOcr(params: {
     });
 
     const rows: SheetOcrExtractedRow[] = interim.map(({ row, idx, extractedName, match }) => {
-      const confidence = Math.max(0, Math.min(1, Number(row.conf ?? row.confidence) || 0.7));
       const duplicateAssociationWarning = Boolean(
         match.associationId && (matchCounts.get(match.associationId) || 0) > 1,
       );
@@ -655,11 +936,11 @@ export async function extractSheetNumbersOcr(params: {
         [ureaExtractedDisbursed, nitrateExtractedDisbursed, sulfateExtractedDisbursed] = p;
       } else {
         const v = extractTriplet(row.v);
-        if (params.sectionType === 'opening') {
+        if (safeSectionType === 'opening') {
           [ureaOpening, nitrateOpening, sulfateOpening] = v;
-        } else if (params.sectionType === 'closing') {
+        } else if (safeSectionType === 'closing') {
           [ureaClosing, nitrateClosing, sulfateClosing] = v;
-        } else if (params.sectionType === 'settlement') {
+        } else if (safeSectionType === 'settlement') {
           [ureaSettlement, nitrateSettlement, sulfateSettlement] = v;
         }
       }
@@ -701,13 +982,19 @@ export async function extractSheetNumbersOcr(params: {
             sulfateClosing,
             sulfateSettlement,
           ]
-        : params.sectionType === 'opening'
+        : safeSectionType === 'opening'
           ? [ureaOpening, nitrateOpening, sulfateOpening]
-          : params.sectionType === 'closing'
+          : safeSectionType === 'closing'
             ? [ureaClosing, nitrateClosing, sulfateClosing]
             : [ureaSettlement, nitrateSettlement, sulfateSettlement];
 
       const hasNullCell = relevantValues.some((v) => v === null);
+      const confidence = calibrateRowConfidence({
+        rawConfidence: row.conf ?? row.confidence,
+        hasNullCell,
+        hasArithmeticMismatch: disbursedMismatchWarnings.length > 0,
+        hasStrongAssociationMatch: Boolean(match.associationId && match.confidence >= 0.75),
+      });
       const needsReview =
         confidence < 0.8 ||
         hasNullCell ||
@@ -735,7 +1022,7 @@ export async function extractSheetNumbersOcr(params: {
         sulfateExtractedDisbursed,
         disbursedMismatchWarnings,
         duplicateAssociationWarning,
-        confidence: Number(confidence.toFixed(2)),
+        confidence,
         needsReview,
         // Automatically uncheck any row needing review (<0.8 confidence, null, unmatched, duplicate, or mismatch)
         include: !needsReview,
@@ -743,11 +1030,11 @@ export async function extractSheetNumbersOcr(params: {
       };
     });
 
+    const summaryNote = buildShortageSummaryNote(summaryNoteClean, rows.length, expectedCount);
+
     return {
       rows,
-      summaryNote: sanitizeExtractedText(
-        parsed.summaryNote || 'تمت القراءة بنجاح. يُرجى مراجعة الصفوف المعلّمة بـ «⚠ راجع» قبل الإدراج.',
-      ),
+      summaryNote,
       rawResponseText,
     };
   } catch (error) {
@@ -778,7 +1065,8 @@ export async function analyzeSingleSheetOcr(params: {
   const prompt = [
     `اقرأ صورة كشف المخزون الفردي للجمعية الزراعية: "${safeAssocName}" لصنف السماد: "${safeFertName}".`,
     `آخر رصيد مسجل بالنظام للمقارنة هو: ${safeBalance} شيكارة.`,
-    `استخرج بداية اليوم، نهاية اليوم، والتسوية بدقة دون تخمين (أرجِع null لأي رقم غير واضح، وحوّل الأرقام العربية ٠-٩ إلى إنجليزية). لا يوجد عمود وارد.`,
+    `اقرأ كل رقم مكتوب بوضوح حتى لو كان بخط اليد أو مكتوبًا بشكل غير منتظم، ولا تترك الخانة فارغة إلا إذا كانت فعليًا غير مقروءة، ممحوة، أو خارج الإطار. وبالمقابل: لا تخمّن رقمًا غير واضح أبدًا؛ في هذه الحالة أعد null وحوّل الأرقام العربية ٠-٩ إلى إنجليزية. لا يوجد عمود وارد.`,
+    `إلزامي — حقل notes: لأي خانة أُعيدت بقيمة null، اكتب ملاحظة توضيحية محددة تذكر اسم الخانة وسبب عدم وضوحها بدقة (مثال: "رقم التسوية غير واضح بسبب انعكاس الضوء" أو "الرصيد الختامي خارج الإطار") بدلاً من الملاحظات العامة.`,
   ].join('\n');
 
   let rawResponseText = '';
@@ -808,7 +1096,11 @@ export async function analyzeSingleSheetOcr(params: {
               extractedClosingBalance: { type: Type.NUMBER, nullable: true },
               extractedSettlement: { type: Type.NUMBER, nullable: true },
               confidence: { type: Type.NUMBER },
-              notes: { type: Type.STRING },
+              notes: {
+                type: Type.STRING,
+                description:
+                  'ملاحظة توضيحية محددة تشرح سبب أي قيمة أُعيدت null (اسم الخانة والسبب الدقيق مثل انعكاس الضوء أو الطمس أو خارج الإطار) بدلاً من الملاحظات العامة.',
+              },
             },
             required: ['confidence', 'notes'],
           },
@@ -818,11 +1110,12 @@ export async function analyzeSingleSheetOcr(params: {
 
     rawResponseText = (response.text || '').trim();
     const parsed = JSON.parse(rawResponseText || '{}') as Record<string, unknown>;
+    const rawConf = parsed.confidence !== undefined && parsed.confidence !== null ? Number(parsed.confidence) : Number.NaN;
     return {
       extractedOpeningBalance: sanitizeNullableNumber(parsed.extractedOpeningBalance),
       extractedClosingBalance: sanitizeNullableNumber(parsed.extractedClosingBalance),
       extractedSettlement: sanitizeNullableNumber(parsed.extractedSettlement),
-      confidence: Math.max(0, Math.min(1, Number(parsed.confidence) || 0.75)),
+      confidence: Number.isFinite(rawConf) ? Math.max(0, Math.min(1, rawConf)) : 0.75,
       notes: sanitizeExtractedText(parsed.notes || 'تم تحليل الكشف الفردي.'),
       rawResponseText,
     };
@@ -852,11 +1145,12 @@ export async function extractManifestOcr(params: {
 
   const prompt = [
     `أنت خبير استخراج بيانات بوالص شحن ونقل الأسمدة الزراعية المصرية.`,
-    `استخرج الحقول من صورة البوليصة بدقة دون تخمين. إذا لم يكن الحقل واضحًا فأرجِع نصًا فارغًا أو null للأرقام.`,
+    `اقرأ كل رقم ونص مكتوب بوضوح حتى لو كان بخط اليد أو مكتوبًا بشكل غير منتظم، ولا تترك الحقل فارغًا إلا إذا كان فعليًا غير مقروء، ممحوًا، أو خارج الإطار. وبالمقابل: لا تخمّن أي قيمة غير واضحة أبدًا؛ أعد نصًا فارغًا أو null للأرقام.`,
+    `اذكر صراحة في مصفوفة warnings سبب أي حقل مهم تركته فارغًا أو null (مثال: "رقم البوليصة غير واضح بسبب الطمس" أو "التاريخ خارج إطار الصورة").`,
     `المحافظات المرجعية: ${govSample}.`,
     `أمثلة الجمعيات: ${assocSample}.`,
     `حدد نوع السماد من القيم: urea (يوريا) أو nitrate (نترات) أو sulfate (سلفات). إذا لم يكن نوع السماد واضحًا أو غير مذكور فأرجِع نصًا فارغًا دون تخمين.`,
-    `أرجِع التاريخ بصيغة YYYY-MM-DD إن كان مكتوبًا بوضوح فقط (وإلا أرجِع نصًا فارغًا دون افتراض تاريخ اليوم)، والوقت بصيغة HH:MM، وعدد الشكاير والوزن بالطن.`,
+    `أرجِع التاريخ بصيغة YYYY-MM-DD إن كان مكتوبًا بوضوح فقط (وإلا أرجِع نصًا فارغًا دون افتراض تاريخ اليوم)، والوقت بصيغة HH:MM، وعدد الشكاير والوزن بالطن، وحوّل الأرقام العربية ٠-٩ إلى إنجليزية.`,
   ].join('\n');
 
   try {
@@ -897,10 +1191,12 @@ export async function extractManifestOcr(params: {
               confidence: { type: Type.NUMBER },
               warnings: {
                 type: Type.ARRAY,
+                description:
+                  'قائمة ملاحظات توضيحية محددة لكل حقل مهم تُرك فارغًا أو null توضح اسم الحقل وسبب عدم وضوحه بدقة (مثل الطمس أو انعكاس الضوء أو خارج الإطار).',
                 items: { type: Type.STRING },
               },
             },
-            required: ['manifestNumber', 'confidence'],
+            required: ['manifestNumber', 'confidence', 'warnings'],
           },
         },
       }),
@@ -964,7 +1260,10 @@ export async function extractManifestOcr(params: {
       driverPhone: sanitizeExtractedText(parsed.driverPhone || ''),
       driverNationalId: sanitizeExtractedText(parsed.driverNationalId || ''),
       supplySource: sanitizeExtractedText(parsed.supplySource || ''),
-      confidence: Math.max(0, Math.min(1, Number(parsed.confidence) || 0.8)),
+      confidence: (() => {
+        const c = parsed.confidence !== undefined && parsed.confidence !== null ? Number(parsed.confidence) : Number.NaN;
+        return Number.isFinite(c) ? Math.max(0, Math.min(1, c)) : 0.8;
+      })(),
       warnings,
     };
   } catch (error) {

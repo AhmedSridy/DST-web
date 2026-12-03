@@ -146,6 +146,39 @@ test('resilientApiFetch retries once on 504 Gateway Timeout and succeeds', async
   assert.equal(res.ok, true);
 });
 
+test('resilientApiFetch surfaces structured server 504 DEADLINE_EXCEEDED immediately without double-retrying', async () => {
+  let calls = 0;
+  const mockFetch: typeof fetch = async () => {
+    calls++;
+    return jsonResponse(
+      {
+        error: 'انتهت مهلة معالجة الصورة لدى خدمة الذكاء الاصطناعي (504).',
+        code: 'DEADLINE_EXCEEDED',
+      },
+      504,
+    );
+  };
+
+  await assert.rejects(
+    () =>
+      resilientApiFetch(
+        '/api/ai/extract-sheet-numbers',
+        { method: 'POST', body: '{}' },
+        {
+          fetchImpl: mockFetch,
+          getIdToken: async () => 'tok',
+          sleep: async () => undefined,
+          isOnline: () => true,
+        },
+      ),
+    (err: unknown) =>
+      err instanceof OcrClientError &&
+      err.code === 'DEADLINE_EXCEEDED' &&
+      err.message.includes('504'),
+  );
+  assert.equal(calls, 1);
+});
+
 test('resilientApiFetch never surfaces raw "Failed to fetch" and differentiates server-reachable vs unreachable', async () => {
   // Case A: /api/ai fails persistently but /api/health responds 200 -> image/upload interruption message
   const mockFetchHealthyServer: typeof fetch = async (input) => {
